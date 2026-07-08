@@ -1,0 +1,672 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>FALLING FLOOR</title>
+<style>
+  html,body{margin:0;padding:0;background:#07070a;height:100%;overflow:hidden;touch-action:none;user-select:none;-webkit-user-select:none}
+  canvas{display:block;cursor:crosshair}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+"use strict";
+/* =====================================================================
+   FALLING FLOOR — every step uses up the world.
+   First step cracks a tile. Second step drops it. The rim erodes.
+   ===================================================================== */
+
+/* ----------------------------- SIM ---------------------------------- */
+const CFG = {
+  n: 15, tile: 42,
+  playerR: 9, speed: 178, accel: 9,
+  startPlayers: 8,
+  collapseT: 0.5,
+  erodeEvery: 8, erodeWarn: 1.0
+};
+const HALF = CFG.n*CFG.tile/2;
+
+function rngFactory(seed){ let s=(seed>>>0)||1; return function(){ s=(s*1664525+1013904223)>>>0; return s/4294967296; }; }
+
+// tile states: 0 solid · 1 cracked · 2 deep-cracked · 3 collapsing · 4 hole
+function createGame(seed, humanIndex){
+  const rand=rngFactory(seed);
+  const g={
+    rand:rand, time:0,
+    tiles:new Array(CFG.n*CFG.n).fill(0),
+    timers:new Array(CFG.n*CFG.n).fill(0),
+    ring:0, erodeT:CFG.erodeEvery, warned:false,
+    players:[], events:[],
+    alive:CFG.startPlayers, over:false, winner:-1,
+    humanIndex:humanIndex, humanPlacement:0
+  };
+  const deck=['cutter','cutter','camper','camper','sprinter','sprinter','wander','panicker'];
+  for(let i=deck.length-1;i>0;i--){const j=(rand()*(i+1))|0;const t=deck[i];deck[i]=deck[j];deck[j]=t;}
+  let di=0;
+  for(let i=0;i<CFG.startPlayers;i++){
+    const a=(i/CFG.startPlayers)*Math.PI*2-Math.PI/2;
+    const r=HALF*0.42;
+    const x=Math.cos(a)*r, y=Math.sin(a)*r;
+    g.players.push({
+      id:i, x:x, y:y, vx:0, vy:0, tx:x, ty:y,
+      alive:true, human:i===humanIndex, lastTile:-1, deathT:-1,
+      bot:i===humanIndex?null:{per:deck[di++],think:rand()*0.15,dirx:0,diry:0}
+    });
+  }
+  return g;
+}
+
+function tileIndex(x,y){
+  const i=Math.floor((x+HALF)/CFG.tile), j=Math.floor((y+HALF)/CFG.tile);
+  if(i<0||i>=CFG.n||j<0||j>=CFG.n) return -1;
+  return i+j*CFG.n;
+}
+function tileCenter(t){
+  const i=t%CFG.n, j=(t/CFG.n)|0;
+  return {x:(i+0.5)*CFG.tile-HALF, y:(j+0.5)*CFG.tile-HALF};
+}
+function ringOf(t){
+  const i=t%CFG.n, j=(t/CFG.n)|0;
+  const c=(CFG.n-1)/2;
+  return Math.max(Math.abs(i-c),Math.abs(j-c));
+}
+
+function stepOn(g,p){
+  const t=tileIndex(p.x,p.y);
+  if(t<0) return t;
+  if(t!==p.lastTile){
+    // a step only counts once you're properly ON the tile (inner core),
+    // so boundary-skating doesn't chew the floor
+    const c=tileCenter(t);
+    const m=CFG.tile/2-8;
+    if(Math.abs(p.x-c.x)<=m&&Math.abs(p.y-c.y)<=m){
+      const s=g.tiles[t];
+      if(s===0){ g.tiles[t]=1; g.events.push({t:'crack',tile:t}); }
+      else if(s===1){ g.tiles[t]=2; g.events.push({t:'crack2',tile:t}); }
+      else if(s===2){ g.tiles[t]=3; g.timers[t]=CFG.collapseT; g.events.push({t:'give',tile:t}); }
+      p.lastTile=t;
+    }
+  }
+  return t;
+}
+
+function erode(g,dt){
+  const maxRing=(CFG.n-1)/2;
+  if(g.ring>maxRing) return;
+  g.erodeT-=dt;
+  if(!g.warned&&g.erodeT<=CFG.erodeWarn){
+    g.warned=true;
+    g.events.push({t:'warn',ring:maxRing-g.ring});
+  }
+  if(g.erodeT<=0){
+    const target=maxRing-g.ring;
+    for(let t=0;t<g.tiles.length;t++){
+      if(ringOf(t)===target&&g.tiles[t]<3){
+        g.tiles[t]=3; g.timers[t]=0.1+g.rand()*0.5;
+      }
+    }
+    g.events.push({t:'erode',ring:target});
+    g.ring++; g.erodeT=CFG.erodeEvery; g.warned=false;
+  }
+}
+
+function tilesUpdate(g,dt){
+  for(let t=0;t<g.tiles.length;t++){
+    if(g.tiles[t]===3){
+      g.timers[t]-=dt;
+      if(g.timers[t]<=0){ g.tiles[t]=4; g.events.push({t:'drop',tile:t}); }
+    }
+  }
+}
+
+function botsThink(g,dt){
+  const maxRing=(CFG.n-1)/2;
+  const dangerRing=maxRing-g.ring; // this ring is next to go
+  for(const p of g.players){
+    if(!p.alive||!p.bot) continue;
+    const b=p.bot;
+    b.think-=dt;
+    if(b.think>0) continue;
+    b.think=0.20+g.rand()*0.12;
+    let bestS=-1e9,bx=p.x,by=p.y;
+    for(let k=0;k<9;k++){
+      let dx=0,dy=0;
+      if(k<8){ const a=k/8*Math.PI*2; dx=Math.cos(a); dy=Math.sin(a); }
+      let nx=p.x+dx*56, ny=p.y+dy*56;
+      const t=tileIndex(nx,ny);
+      if(t>=0){ const c=tileCenter(t); nx=c.x; ny=c.y; } // bots walk center-to-center
+      let s=0;
+      if(t<0){ s-=100; }
+      else {
+        const st=g.tiles[t];
+        if(st===0) s+=0;
+        else if(st===1) s-=1.2;
+        else if(st===2) s-=4;
+        else s-=100;
+        const r=ringOf(t);
+        if(r>=dangerRing) s-=(g.erodeT<2.5?12:2.5); // rim about to go
+        s-=r*0.12; // mild inward preference
+        // half-step check: don't path across a pit
+        const mt=tileIndex(p.x+dx*28,p.y+dy*28);
+        if(mt>=0&&g.tiles[mt]>=3) s-=100;
+        if(mt<0) s-=100;
+      }
+      // spacing
+      for(const q of g.players){
+        if(q===p||!q.alive) continue;
+        const d=Math.hypot(q.x-nx,q.y-ny);
+        if(d<40) s-=0.8;
+      }
+      if(k<8&&dx===b.dirx&&dy===b.diry) s+=0.8; // momentum: burn lines, not carpets
+      if(k===8&&t>=0&&g.tiles[t]<=1) s+=(b.per==='camper'?2.4:1.2); // standing is free
+      if(b.per==='sprinter'&&k<8) s+=0.5;
+      if(b.per==='panicker') s+=(g.rand()-0.5)*2.4;
+      if(b.per==='cutter'&&t>=0&&g.tiles[t]===2){
+        // blow a cracked tile if a rival stands next to it
+        for(const q of g.players){
+          if(q===p||!q.alive) continue;
+          const qt=tileIndex(q.x,q.y);
+          if(qt>=0){
+            const qi=qt%CFG.n,qj=(qt/CFG.n)|0,ti=t%CFG.n,tj=(t/CFG.n)|0;
+            if(Math.abs(qi-ti)+Math.abs(qj-tj)===1){ s+=4.5; break; }
+          }
+        }
+      }
+      s+=(g.rand()-0.5)*0.3;
+      if(s>bestS){bestS=s;bx=nx;by=ny;if(k<8){b.dirx=dx;b.diry=dy;}else{b.dirx=0;b.diry=0;}}
+    }
+    p.tx=bx; p.ty=by;
+  }
+}
+
+function integrate(g,dt){
+  for(const p of g.players){
+    if(!p.alive) continue;
+    const dx=p.tx-p.x, dy=p.ty-p.y, d=Math.hypot(dx,dy);
+    let dvx=0,dvy=0;
+    if(d>1){const sp=Math.min(CFG.speed,d*8);dvx=dx/d*sp;dvy=dy/d*sp;}
+    const k=Math.min(1,CFG.accel*dt);
+    p.vx+=(dvx-p.vx)*k; p.vy+=(dvy-p.vy)*k;
+    p.x+=p.vx*dt; p.y+=p.vy*dt;
+  }
+  for(let it=0;it<2;it++){
+    for(let i=0;i<g.players.length;i++){
+      const a=g.players[i]; if(!a.alive) continue;
+      for(let j=i+1;j<g.players.length;j++){
+        const b=g.players[j]; if(!b.alive) continue;
+        let dx=b.x-a.x, dy=b.y-a.y, d=Math.hypot(dx,dy);
+        const min=CFG.playerR*2;
+        if(d<min){
+          if(d<0.01){dx=1;dy=0;d=1;}
+          const push=(min-d)/2; dx/=d; dy/=d;
+          a.x-=dx*push;a.y-=dy*push;b.x+=dx*push;b.y+=dy*push;
+        }
+      }
+    }
+    for(const p of g.players){
+      if(!p.alive) continue;
+      const m=HALF-CFG.playerR;
+      if(p.x<-m)p.x=-m; if(p.x>m)p.x=m;
+      if(p.y<-m)p.y=-m; if(p.y>m)p.y=m;
+    }
+  }
+}
+
+function deaths(g){
+  const doomed=[];
+  for(const p of g.players){
+    if(!p.alive) continue;
+    const t=stepOn(g,p);
+    if(t<0) doomed.push(p);
+    else if(g.tiles[t]===4){
+      // you fall when your center is properly over the pit —
+      // edges can be clung to, but ONLY if there is something to cling TO:
+      // an intact tile whose edge is within reach. Two holes make no ledge.
+      const c=tileCenter(t), m=CFG.tile/2-6;
+      if(Math.abs(p.x-c.x)<=m&&Math.abs(p.y-c.y)<=m) doomed.push(p);
+      else{
+        const i0=t%CFG.n, j0=(t/CFG.n)|0;
+        let held=false;
+        for(let dj=-1;dj<=1&&!held;dj++)for(let di=-1;di<=1&&!held;di++){
+          if(!di&&!dj) continue;
+          const i=i0+di, j=j0+dj;
+          if(i<0||j<0||i>=CFG.n||j>=CFG.n) continue;
+          const nt=j*CFG.n+i;
+          if(g.tiles[nt]>2) continue; // holes and falling tiles hold no one
+          const nc=tileCenter(nt), reach=CFG.tile/2+CFG.playerR;
+          if(Math.abs(p.x-nc.x)<=reach&&Math.abs(p.y-nc.y)<=reach) held=true;
+        }
+        if(!held) doomed.push(p);
+      }
+    }
+  }
+  for(const p of doomed){
+    if(g.alive<=1) break;
+    p.alive=false; p.deathT=g.time; g.alive--;
+    g.events.push({t:'pop',x:p.x,y:p.y,id:p.id,human:p.human});
+    if(p.human) g.humanPlacement=Math.max(2,g.alive+1);
+  }
+  if(g.alive<=1&&!g.over){
+    g.over=true; let w=-1;
+    for(const p of g.players) if(p.alive) w=p.id;
+    g.winner=w;
+    if(w>=0&&g.players[w].human) g.humanPlacement=1;
+    g.events.push({t:'end',winner:w});
+  }
+}
+
+function step(g,dt,humanTarget){
+  if(g.over) return;
+  g.time+=dt;
+  if(humanTarget&&g.humanIndex>=0){
+    const h=g.players[g.humanIndex];
+    if(h.alive){ h.tx=humanTarget.x; h.ty=humanTarget.y; }
+  }
+  botsThink(g,dt);
+  integrate(g,dt);
+  tilesUpdate(g,dt);
+  erode(g,dt);
+  deaths(g);
+  if(g.events.length>500) g.events.splice(0,400);
+}
+
+globalThis.__SIM__={CFG:CFG,createGame:createGame,step:step,tileIndex:tileIndex,ringOf:ringOf};
+
+/* ------------------------- BROWSER SHELL ----------------------------- */
+if (typeof window!=='undefined') (function(){
+  const cv=document.getElementById('c'), ctx=cv.getContext('2d');
+  const COL={bg:'#07070a',fg:'#f2f3f5',red:'#ff3346',amber:'#ffb02e'};
+  const PCOLS=['#f2f3f5','#4fd1ff','#3dffc0','#8aff5a','#ffd24f','#ff9e4a','#ff7ad9','#b48bff'];
+  function withA(hex,a){
+    const r=parseInt(hex.slice(1,3),16),g2=parseInt(hex.slice(3,5),16),b=parseInt(hex.slice(5,7),16);
+    return 'rgba('+r+','+g2+','+b+','+a+')';
+  }
+  const L=(HALF+55)*2;
+  let W=0,H=0,DPR=1,SC=1;
+  function resize(){
+    DPR=Math.min(2,window.devicePixelRatio||1);
+    W=window.innerWidth;H=window.innerHeight;
+    cv.width=W*DPR;cv.height=H*DPR;
+    cv.style.width=W+'px';cv.style.height=H+'px';
+    SC=Math.min(W,H)/L;
+  }
+  window.addEventListener('resize',resize);resize();
+
+  let mode='title', g=createGame((Math.random()*1e9)|0,-1), overT=0, attractWait=0;
+
+  /* ================== LEAVELUCK PARTY HOOK ================== */
+  const PARTY=(function(){try{const q=new URLSearchParams(location.search);if(q.get('party')!=='1')return null;return{seed:(parseInt(q.get('seed'),10)||1)>>>0,human:q.has('human')?parseInt(q.get('human'),10):0,demo:q.get('demo')==='1',names:q.get('names')?q.get('names').split(',').map(decodeURIComponent):null,sent:false,rt:null};}catch(e){return null;}})();
+  if(PARTY&&PARTY.names&&typeof NAMES!=='undefined'){for(let i=0;i<8&&i<PARTY.names.length;i++){const nn=(PARTY.names[i]||'').slice(0,10).toUpperCase();if(nn)NAMES[i]=nn;}}
+  function partyRank(){
+    return g.players.map(p=>p.id).sort(function(a,b){
+      const A=g.players[a],B=g.players[b];
+      if(a===g.winner)return -1; if(b===g.winner)return 1;
+      if(A.alive!==B.alive)return A.alive?-1:1;
+      return (B.deathT||0)-(A.deathT||0);
+    });
+  }
+  if(PARTY){
+    /* the conductor: the level starts ON the downbeat of its own song */
+    PARTY.trk=null; PARTY.began=false;
+    function partyBegin(){
+      if(PARTY.began) return; PARTY.began=true;
+      const tr=PARTY.trk;
+      if(!tr||!tr.bpm||PARTY.demo){ newGame(); return; }
+      const beat=60/tr.bpm, bar=beat*4;
+      const grid=tr.epoch+tr.offset;
+      let wait=(bar-(((Date.now()/1000)-grid)%bar))%bar;
+      if(wait<0.15) wait+=bar;
+      setTimeout(function(){
+        newGame();
+        if(g&&typeof g.phaseT==='number'&&g.phaseT>0) g.phaseT=Math.max(g.phaseT,beat*4); // the reveal breathes one bar
+        const until=Date.now()/1000+beat*8;
+        (function pulse(){
+          if(Date.now()/1000>until||mode==='title') return;
+          try{
+            const cv=document.getElementById('c'), c2=cv.getContext('2d');
+            const ph=(((Date.now()/1000)-grid)%beat)/beat;
+            const a=Math.max(0,0.30*(1-ph));
+            c2.save();
+            c2.strokeStyle='rgba(255,51,70,'+a.toFixed(3)+')';
+            c2.lineWidth=10*(1-ph)+2;
+            c2.strokeRect(6,6,cv.width-12,cv.height-12);
+            c2.restore();
+          }catch(e){}
+          requestAnimationFrame(pulse);
+        })();
+      },wait*1000);
+    }
+    window.addEventListener('message',function(e){
+      const d=e.data||{};
+      if(d.ll==='track'&&!PARTY.demo&&d.bpm>0){
+        PARTY.trk={bpm:d.bpm,offset:d.offset||0,epoch:d.epoch||Date.now()/1000};
+        if(!PARTY.began) partyBegin();
+      }
+    });
+    setTimeout(partyBegin,1200); // if the conductor is silent, play anyway
+    setInterval(function(){
+      if(!PARTY.demo&&!PARTY.deadSent&&mode!=='title'&&g&&!g.over){
+        const hp=g.players&&g.players[PARTY.human];
+        if(hp&&hp.alive===false){
+          PARTY.deadSent=true;
+          try{parent.postMessage({ll:'dead',game:'floor'},'*');}catch(e){}
+        }
+      }
+      if(mode!=='title'&&g&&g.over){
+        if(PARTY.demo){
+          if(!PARTY.rt) PARTY.rt=setTimeout(function(){PARTY.rt=null;newGame();},1500);
+          return;
+        }
+        if(!PARTY.sent){
+          PARTY.sent=true;
+          setTimeout(function(){try{parent.postMessage({ll:'result',game:'floor',rank:partyRank()},'*');}catch(e){}},1700);
+        }
+      }
+    },160);
+  }
+  /* =========================================================== */
+  let best=0; try{best=parseInt(localStorage.getItem('floor_best')||'0',10)||0;}catch(e){}
+  const fx={parts:[],rings:[],flash:0,shake:0};
+
+  const ptr={x:0,y:0,has:false}; const keys={};
+  function toLogical(cx,cy){return{x:(cx-W/2)/SC,y:(cy-H/2)/SC};}
+  window.addEventListener('pointermove',e=>{const p=toLogical(e.clientX,e.clientY);ptr.x=p.x;ptr.y=p.y;ptr.has=true;});
+  window.addEventListener('pointerdown',e=>{
+    ensureAudio();
+    const p=toLogical(e.clientX,e.clientY);ptr.x=p.x;ptr.y=p.y;ptr.has=true;
+    if(mode==='title'){ if(!PARTY) newGame(); }
+    else if(mode==='over'&&overT>0.5){ if(!PARTY) newGame(); }
+    else if(mode==='play'&&g.humanIndex>=0&&!g.players[g.humanIndex].alive&&!g.over) skipToEnd();
+  });
+  window.addEventListener('contextmenu',e=>e.preventDefault());
+  const KEYMAP={ArrowUp:'up',KeyW:'up',ArrowDown:'down',KeyS:'down',ArrowLeft:'left',KeyA:'left',ArrowRight:'right',KeyD:'right'};
+  window.addEventListener('keydown',e=>{
+    ensureAudio();
+    if(KEYMAP[e.code]){keys[KEYMAP[e.code]]=true;e.preventDefault();}
+    if(e.code==='KeyM'){muted=!muted;}
+    if(e.code==='Space'||e.code==='Enter'){
+      e.preventDefault();
+      if(mode==='title'){ if(!PARTY) newGame(); }
+      else if(mode==='over'&&overT>0.5){ if(!PARTY) newGame(); }
+      else if(mode==='play'&&g.humanIndex>=0&&!g.players[g.humanIndex].alive&&!g.over) skipToEnd();
+    }
+  });
+  window.addEventListener('keyup',e=>{if(KEYMAP[e.code])keys[KEYMAP[e.code]]=false;});
+
+  function newGame(){
+    g=createGame(PARTY&&!PARTY.demo?PARTY.seed:(Math.random()*1e9)|0,PARTY?(PARTY.demo?-1:PARTY.human):0);
+    mode='play';overT=0;
+    fx.parts.length=0;fx.rings.length=0;fx.flash=0;fx.shake=0;
+    ptr.has=false;
+  }
+  function skipToEnd(){
+    let guard=0;
+    while(!g.over&&guard++<30000) step(g,0.05,null);
+    g.events.length=0;
+  }
+
+  let AC=null,master=null,muted=false;
+  function ensureAudio(){
+    if(AC) return;
+    try{AC=new (window.AudioContext||window.webkitAudioContext)();
+      master=AC.createGain();master.gain.value=0.5;master.connect(AC.destination);
+    }catch(e){}
+  }
+  function tone(f,dur,type,vol,slide,when){
+    if(!AC||muted) return;
+    try{
+      const t0=AC.currentTime+(when||0);
+      const o=AC.createOscillator(),gn=AC.createGain();
+      o.type=type||'sine';o.frequency.setValueAtTime(f,t0);
+      if(slide)o.frequency.exponentialRampToValueAtTime(Math.max(1,slide),t0+dur);
+      gn.gain.setValueAtTime(vol,t0);
+      gn.gain.exponentialRampToValueAtTime(0.0001,t0+dur);
+      o.connect(gn);gn.connect(master);
+      o.start(t0);o.stop(t0+dur+0.02);
+    }catch(e){}
+  }
+
+  function spawnPop(x,y,human,col){
+    fx.rings.push({x:x,y:y,t:0,life:0.45,human:human});
+    const n=human?10:7;
+    for(let i=0;i<n;i++){
+      const a=Math.random()*Math.PI*2,sp=50+Math.random()*120;
+      fx.parts.push({x:x,y:y,vx:Math.cos(a)*sp,vy:Math.sin(a)*sp,t:0,life:0.4+Math.random()*0.25,col:col});
+    }
+  }
+  function drainEvents(silent){
+    for(const ev of g.events){
+      if(ev.t==='crack'){ if(!silent) tone(240+Math.random()*80,0.05,'square',0.045,120); }
+      else if(ev.t==='crack2'){ if(!silent) tone(190,0.06,'square',0.055,90); }
+      else if(ev.t==='give'){ if(!silent) tone(160,0.1,'square',0.07,60); }
+      else if(ev.t==='drop'){
+        if(!silent) tone(90,0.14,'triangle',0.08,32);
+        fx.shake=Math.max(fx.shake,0.12);
+      }
+      else if(ev.t==='warn'){ if(!silent){tone(196,0.2,'square',0.07);tone(196,0.2,'square',0.07,0,0.3);} }
+      else if(ev.t==='erode'){ fx.shake=Math.max(fx.shake,0.4); if(!silent) tone(55,0.7,'sawtooth',0.13,28); }
+      else if(ev.t==='pop'){
+        spawnPop(ev.x,ev.y,ev.human,PCOLS[ev.id]);
+        fx.shake=Math.max(fx.shake,ev.human?1:0.35);
+        if(!silent) tone(200,0.25,'sine',0.15,40);
+        if(ev.human){fx.flash=Math.max(fx.flash,0.7);if(!silent)tone(65,0.45,'sine',0.28,34);}
+      }
+      else if(ev.t==='end'){
+        if(!silent){
+          if(ev.winner>=0&&g.players[ev.winner].human)[440,554,659,880].forEach((f,i)=>tone(f,0.18,'sine',0.13,0,i*0.09));
+          else tone(98,0.5,'sine',0.15,60);
+        }
+      }
+    }
+    g.events.length=0;
+  }
+
+  let last=performance.now();
+  function frame(now){
+    const dt=Math.min(0.05,(now-last)/1000);last=now;
+    update(dt);draw();
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+
+  function update(dt){
+    fx.flash=Math.max(0,fx.flash-dt*2.2);
+    fx.shake=Math.max(0,fx.shake-dt*4);
+    for(const p of fx.parts){p.t+=dt;p.x+=p.vx*dt;p.y+=p.vy*dt;p.vx*=Math.pow(0.05,dt);p.vy*=Math.pow(0.05,dt);}
+    fx.parts=fx.parts.filter(p=>p.t<p.life);
+    for(const r of fx.rings)r.t+=dt;
+    fx.rings=fx.rings.filter(r=>r.t<r.life);
+
+    if(mode==='title'){
+      step(g,dt,null);
+      if(g.over){attractWait+=dt;if(attractWait>1.4){g=createGame((Math.random()*1e9)|0,-1);attractWait=0;}}
+      drainEvents(true);
+      return;
+    }
+    let ht=null;
+    const h=g.humanIndex>=0?g.players[g.humanIndex]:null;
+    if(mode==='play'&&h&&h.alive){
+      if(keys.up||keys.down||keys.left||keys.right){
+        const vx=(keys.right?1:0)-(keys.left?1:0),vy=(keys.down?1:0)-(keys.up?1:0);
+        ht={x:h.x+vx*600,y:h.y+vy*600};
+      } else if(ptr.has) ht={x:ptr.x,y:ptr.y};
+    }
+    step(g,dt,ht);
+    drainEvents(false);
+    if(g.over&&mode==='play'){
+      mode='over';overT=0;
+      const pl=g.humanPlacement||8;
+      if(best===0||pl<best){best=pl;try{localStorage.setItem('floor_best',''+pl);}catch(e){}}
+    }
+    if(mode==='over')overT+=dt;
+  }
+
+  function ord(n){const s=['th','st','nd','rd'],v=n%100;return n+(s[(v-20)%10]||s[v]||s[0]);}
+  function text(str,x,y,size,color,weight,spacing){
+    ctx.fillStyle=color;
+    ctx.font=(weight||400)+' '+size+'px ui-monospace, Menlo, Consolas, monospace';
+    ctx.textAlign='center';ctx.textBaseline='middle';
+    try{ctx.letterSpacing=(spacing||0)+'px';}catch(e){}
+    ctx.fillText(str,x,y);
+    try{ctx.letterSpacing='0px';}catch(e){}
+  }
+
+  function crackPath(t,x,y,s){
+    // deterministic jagged cracks per tile
+    let h=(t*2654435761)>>>0;
+    const rnd=()=>{h=(h*1664525+1013904223)>>>0;return h/4294967296;};
+    ctx.beginPath();
+    for(let k=0;k<2;k++){
+      let px=x+rnd()*s, py=y+rnd()*s*0.3;
+      ctx.moveTo(px,py);
+      for(let m=0;m<3;m++){
+        px+=(rnd()-0.5)*s*0.7; py+=s*0.28+rnd()*s*0.1;
+        ctx.lineTo(px,py);
+      }
+    }
+    ctx.stroke();
+  }
+
+  function drawScene(){
+    ctx.save();
+    const shx=(Math.random()-0.5)*fx.shake*7,shy=(Math.random()-0.5)*fx.shake*7;
+    ctx.translate(W/2+shx,H/2+shy);
+    ctx.scale(SC,SC);
+    const maxRing=(CFG.n-1)/2;
+    const dangerRing=maxRing-g.ring;
+    const warning=g.erodeT<=CFG.erodeWarn&&g.ring<=maxRing;
+
+    // tiles
+    const s=CFG.tile;
+    for(let t=0;t<g.tiles.length;t++){
+      const st=g.tiles[t];
+      if(st===4) continue; // hole = void
+      const i=t%CFG.n, j=(t/CFG.n)|0;
+      const x=i*s-HALF, y=j*s-HALF;
+      // base
+      ctx.fillStyle=st>=1?'rgba(242,243,245,0.030)':'rgba(242,243,245,0.055)';
+      ctx.fillRect(x+1,y+1,s-2,s-2);
+      ctx.strokeStyle='rgba(242,243,245,0.10)';
+      ctx.lineWidth=1;
+      ctx.strokeRect(x+1,y+1,s-2,s-2);
+      if(st===1){
+        ctx.strokeStyle='rgba(242,243,245,0.30)';
+        crackPath(t,x+4,y+4,s-8);
+      } else if(st===2){
+        ctx.strokeStyle='rgba(242,243,245,0.45)';
+        crackPath(t,x+4,y+4,s-8);
+        crackPath(t+7777,x+4,y+4,s-8);
+      } else if(st===3){
+        const fl=0.35+0.45*Math.sin(g.time*26+t);
+        ctx.fillStyle='rgba(255,51,70,'+(fl*0.35)+')';
+        ctx.fillRect(x+1,y+1,s-2,s-2);
+        ctx.strokeStyle='rgba(255,51,70,'+fl+')';
+        crackPath(t,x+4,y+4,s-8);
+      }
+      // rim warning pulse
+      if(warning&&ringOf(t)===dangerRing&&st<3){
+        const fl=0.25+0.3*Math.sin(g.time*14);
+        ctx.fillStyle='rgba(255,51,70,'+fl*0.3+')';
+        ctx.fillRect(x+1,y+1,s-2,s-2);
+      }
+    }
+
+    // players
+    const list=g.players.slice().sort((a,b)=>(a.human?1:0)-(b.human?1:0));
+    for(const p of list){
+      if(!p.alive) continue;
+      const spd=Math.hypot(p.vx,p.vy)/CFG.speed;
+      const ang=Math.atan2(p.vy,p.vx);
+      const k=Math.min(0.16,spd*0.16);
+      ctx.save();
+      ctx.translate(p.x,p.y);ctx.rotate(ang);ctx.scale(1+k,1-k);ctx.rotate(-ang);
+      if(p.human){
+        ctx.fillStyle='rgba(242,243,245,0.13)';
+        ctx.beginPath();ctx.arc(0,0,CFG.playerR+7,0,7);ctx.fill();
+      }
+      ctx.fillStyle=PCOLS[p.id];
+      ctx.beginPath();ctx.arc(0,0,CFG.playerR,0,7);ctx.fill();
+      ctx.restore();
+      // standing on a collapsing tile: red flicker ring
+      const t=tileIndex(p.x,p.y);
+      if(t>=0&&g.tiles[t]===3){
+        const fl=0.5+0.5*Math.sin(g.time*30);
+        ctx.strokeStyle='rgba(255,51,70,'+fl+')';
+        ctx.lineWidth=1.5;
+        ctx.beginPath();ctx.arc(p.x,p.y,CFG.playerR+4.5,0,7);ctx.stroke();
+      }
+      if(g.over&&g.winner===p.id){
+        const pu=1+0.15*Math.sin(performance.now()/180);
+        ctx.strokeStyle=withA(PCOLS[p.id],0.9);ctx.lineWidth=1.5;
+        ctx.beginPath();ctx.arc(p.x,p.y,(CFG.playerR+6)*pu,0,7);ctx.stroke();
+      }
+    }
+
+    for(const r of fx.rings){
+      const q=r.t/r.life;
+      ctx.strokeStyle=(r.human?'rgba(255,51,70,':'rgba(242,243,245,')+((1-q)*0.85)+')';
+      ctx.lineWidth=2;
+      ctx.beginPath();ctx.arc(r.x,r.y,CFG.playerR+q*26,0,7);ctx.stroke();
+    }
+    for(const p of fx.parts){
+      const q=p.t/p.life;
+      ctx.fillStyle=withA(p.col,(1-q)*0.9);
+      ctx.fillRect(p.x-1.5,p.y-1.5,3,3);
+    }
+    ctx.restore();
+  }
+
+  function draw(){
+    ctx.setTransform(DPR,0,0,DPR,0,0);
+    ctx.fillStyle=COL.bg;ctx.fillRect(0,0,W,H);
+    drawScene();
+    if(fx.flash>0){ctx.fillStyle='rgba(255,255,255,'+(fx.flash*0.3)+')';ctx.fillRect(0,0,W,H);}
+
+    const cx=W/2;
+    if(mode==='title'){
+      ctx.fillStyle='rgba(7,7,10,0.74)';ctx.fillRect(0,0,W,H);
+      const ts=Math.min(58,W/13);
+      text('FALLING FLOOR',cx,H*0.34,ts,COL.fg,600,ts*0.26);
+      ctx.fillStyle=COL.red;
+      ctx.fillRect(cx-ts*3.0,H*0.34+ts*0.72,ts*6.0,2);
+      text('EVERY STEP USES UP THE WORLD.',cx,H*0.34+ts*1.2,Math.min(15,W/34),'rgba(242,243,245,0.85)',400,1.5);
+      text('EVERY STEP WEARS A TILE. THE THIRD STEP DROPS IT. THE RIM ERODES.',cx,H*0.34+ts*1.2+24,Math.min(14,W/38),'rgba(255,51,70,0.95)',400,1);
+      const bl=0.55+0.4*Math.sin(performance.now()/380);
+      text('CLICK TO ENTER',cx,H*0.66,17,'rgba(242,243,245,'+bl+')',600,3);
+      text('MOVE — MOUSE / TOUCH / WASD      M — SOUND',cx,H*0.66+34,11,'rgba(242,243,245,0.4)',400,1);
+      if(best>0) text('BEST — '+ord(best).toUpperCase(),cx,H*0.66+56,11,'rgba(255,176,46,0.6)',400,1);
+      return;
+    }
+
+    if(!g.over){
+      let solid=0;
+      for(const t of g.tiles) if(t<3) solid++;
+      text('FLOOR '+Math.round(solid/g.tiles.length*100)+'%   ·   '+g.alive+' REMAIN',cx,26,12,'rgba(242,243,245,0.5)',400,1.5);
+      if(g.erodeT<=CFG.erodeWarn){
+        const bl=0.6+0.4*Math.sin(performance.now()/160);
+        text('THE EDGE IS GOING',cx,50,13,'rgba(255,51,70,'+bl+')',600,2);
+      }
+      const h=g.humanIndex>=0?g.players[g.humanIndex]:null;
+      if(h&&!h.alive){
+        text('FELL — '+ord(g.humanPlacement).toUpperCase()+'   ·   WATCHING   ·   TAP TO SKIP',cx,H-28,12,'rgba(255,51,70,0.85)',400,1.5);
+      }
+    } else if(mode==='over'){
+      ctx.fillStyle='rgba(7,7,10,'+Math.min(0.6,overT)+')';ctx.fillRect(0,0,W,H);
+      const win=g.winner>=0&&g.players[g.winner].human;
+      const big=Math.min(52,W/11);
+      if(win) text('THE LAST TILE IS YOURS.',cx,H*0.4,Math.min(42,W/14),COL.fg,600,3);
+      else text('FELL — '+ord(g.humanPlacement).toUpperCase()+'.',cx,H*0.4,big,COL.red,600,big*0.15);
+      text('EVERY STEP WAS SPENT.',cx,H*0.4+big*0.9,14,'rgba(242,243,245,0.7)',400,2);
+      if(best>0) text('BEST — '+ord(best).toUpperCase(),cx,H*0.4+big*0.9+24,12,'rgba(255,176,46,0.6)',400,1.5);
+      if(overT>0.5){
+        const bl=0.55+0.4*Math.sin(performance.now()/380);
+        text('CLICK — ONE MORE ROUND',cx,H*0.68,15,'rgba(242,243,245,'+bl+')',600,2.5);
+      }
+    }
+  }
+})();
+</script>
+</body>
+</html>

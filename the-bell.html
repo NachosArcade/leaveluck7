@@ -1,0 +1,946 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>THE BELL</title>
+<style>
+  html,body{margin:0;padding:0;background:#07070a;height:100%;overflow:hidden;touch-action:none;user-select:none;-webkit-user-select:none}
+  canvas{display:block;cursor:crosshair}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+"use strict";
+/* =====================================================================
+   THE BELL — every half minute it tells one true thing.
+   The killers can make it lie. Twice each.
+   ===================================================================== */
+
+/* ----------------------------- SIM ---------------------------------- */
+const CFG = {
+  half: 300, room: 200, doorW: 60,
+  playerR: 9, speed: 165, accel: 9,
+  startPlayers: 8,
+  seeRange: 190,
+  killRange: 26, killCD: 26,
+  bodyRange: 210,
+  meetT: 10, revealT: 2.6,
+  bellEvery: 32, tamperTokens: 1,
+  timeCap: 300
+};
+const ROOMS=['NORTHWEST','NORTH','NORTHEAST','WEST','THE HALL','EAST','SOUTHWEST','SOUTH','SOUTHEAST'];
+
+function rngFactory(seed){ let s=(seed>>>0)||1; return function(){ s=(s*1664525+1013904223)>>>0; return s/4294967296; }; }
+
+function buildWalls(){
+  const w=[], H=CFG.half, D=CFG.doorW/2;
+  w.push({x1:-H,y1:-H,x2:H,y2:-H},{x1:H,y1:-H,x2:H,y2:H},{x1:H,y1:H,x2:-H,y2:H},{x1:-H,y1:H,x2:-H,y2:-H});
+  for(const c of [-100,100]){
+    for(let r=0;r<3;r++){
+      const a=-H+r*200, m=a+100;
+      w.push({x1:c,y1:a,x2:c,y2:m-D});
+      w.push({x1:c,y1:m+D,x2:c,y2:a+200});
+      w.push({x1:a,y1:c,x2:m-D,y2:c});
+      w.push({x1:m+D,y1:c,x2:a+200,y2:c});
+    }
+  }
+  return w;
+}
+const WALLS=buildWalls();
+
+function segInt(ax,ay,bx,by,cx,cy,dx,dy){
+  const d1=(dx-cx)*(ay-cy)-(dy-cy)*(ax-cx);
+  const d2=(dx-cx)*(by-cy)-(dy-cy)*(bx-cx);
+  const d3=(bx-ax)*(cy-ay)-(by-ay)*(cx-ax);
+  const d4=(bx-ax)*(dy-ay)-(by-ay)*(dx-ax);
+  return ((d1>0&&d2<0)||(d1<0&&d2>0))&&((d3>0&&d4<0)||(d3<0&&d4>0));
+}
+function los(ax,ay,bx,by){
+  if(Math.hypot(bx-ax,by-ay)>CFG.seeRange) return false;
+  for(const w of WALLS) if(segInt(ax,ay,bx,by,w.x1,w.y1,w.x2,w.y2)) return false;
+  return true;
+}
+function roomOf(x,y){
+  const c=Math.min(2,Math.max(0,Math.floor((x+CFG.half)/200)));
+  const r=Math.min(2,Math.max(0,Math.floor((y+CFG.half)/200)));
+  return c+r*3;
+}
+function roomCenter(rm){
+  const c=rm%3, r=(rm/3)|0;
+  return {x:-CFG.half+c*200+100, y:-CFG.half+r*200+100};
+}
+function doorBetween(a,b){
+  const A=roomCenter(a), B=roomCenter(b);
+  return {x:(A.x+B.x)/2, y:(A.y+B.y)/2};
+}
+function nextWaypoint(x,y,tx,ty){
+  const a=roomOf(x,y), b=roomOf(tx,ty);
+  if(a===b) return {x:tx,y:ty};
+  const prev=new Array(9).fill(-1); prev[a]=a;
+  const q=[a];
+  while(q.length){
+    const cur=q.shift();
+    if(cur===b) break;
+    const cc=cur%3, cr=(cur/3)|0;
+    const nb=[];
+    if(cc>0)nb.push(cur-1); if(cc<2)nb.push(cur+1);
+    if(cr>0)nb.push(cur-3); if(cr<2)nb.push(cur+3);
+    for(const n of nb) if(prev[n]<0){ prev[n]=cur; q.push(n); }
+  }
+  let stp=b;
+  while(prev[stp]!==a&&prev[stp]>=0&&stp!==a) stp=prev[stp];
+  if(stp===a) return {x:tx,y:ty};
+  return doorBetween(a,stp);
+}
+
+function createGame(seed, humanIndex){
+  const rand=rngFactory(seed);
+  const g={
+    rand:rand, time:0,
+    phase:'reveal', phaseT:CFG.revealT,
+    players:[], bodies:[], events:[], lastKillT:0,
+    bellT:CFG.bellEvery, bells:0,
+    shiftRoom:(rand()*9)|0, shiftT:12,
+    meet:null,
+    alive:CFG.startPlayers, over:false, winners:'', winReason:'',
+    humanIndex:humanIndex, killers:[]
+  };
+  while(g.killers.length<2){
+    const k=(rand()*CFG.startPlayers)|0;
+    if(g.killers.indexOf(k)<0) g.killers.push(k);
+  }
+  const deck=['visible','visible','buddy','buddy','wander','wander','loner'];
+  for(let i=deck.length-1;i>0;i--){const j=(rand()*(i+1))|0;const t=deck[i];deck[i]=deck[j];deck[j]=t;}
+  let di=0;
+  for(let i=0;i<CFG.startPlayers;i++){
+    const a=(i/CFG.startPlayers)*Math.PI*2-Math.PI/2;
+    const r=110;
+    const x=Math.cos(a)*r, y=Math.sin(a)*r;
+    const isBot=i!==humanIndex;
+    const isKiller=g.killers.indexOf(i)>=0;
+    g.players.push({
+      id:i, x:x, y:y, vx:0, vy:0, tx:x, ty:y,
+      alive:true, human:!isBot,
+      killer:isKiller, killCD:8+rand()*6, fleeT:0,
+      tokens:isKiller?CFG.tamperTokens:0,
+      bot:isBot?{
+        per:isKiller?'killer':deck[di++],
+        think:rand()*0.3,
+        sus:new Array(CFG.startPlayers).fill(0),
+        seenRoom:new Array(CFG.startPlayers).fill(4),
+        seenT:new Array(CFG.startPlayers).fill(0),
+        wx:x, wy:y, wt:0,
+        pth:0.7+rand()*1.0,
+        wp:0.2+rand()*1.3, wg:0.2+rand()*1.3
+      }:null,
+      vote:-2
+    });
+  }
+  return g;
+}
+
+function wallPush(p){
+  for(const w of WALLS){
+    const dx=w.x2-w.x1, dy=w.y2-w.y1;
+    const L2=dx*dx+dy*dy||1;
+    let t=((p.x-w.x1)*dx+(p.y-w.y1)*dy)/L2;
+    t=Math.max(0,Math.min(1,t));
+    const cx=w.x1+dx*t, cy=w.y1+dy*t;
+    let ox=p.x-cx, oy=p.y-cy;
+    const d=Math.hypot(ox,oy), min=CFG.playerR+2;
+    if(d<min){
+      if(d<0.01){ox=1;oy=0;} else {ox/=d;oy/=d;}
+      p.x=cx+ox*min; p.y=cy+oy*min;
+    }
+  }
+}
+function integrate(g,dt){
+  if(g.phase!=='free') return;
+  for(const p of g.players){
+    if(!p.alive) continue;
+    const wp=p.bot?nextWaypoint(p.x,p.y,p.tx,p.ty):{x:p.tx,y:p.ty};
+    const dx=wp.x-p.x, dy=wp.y-p.y, d=Math.hypot(dx,dy);
+    p.fleeT-=dt;
+    const ms=CFG.speed*(p.fleeT>0?1.25:1);
+    let dvx=0,dvy=0;
+    if(d>2){const sp=Math.min(ms,d*8);dvx=dx/d*sp;dvy=dy/d*sp;}
+    const k=Math.min(1,CFG.accel*dt);
+    p.vx+=(dvx-p.vx)*k; p.vy+=(dvy-p.vy)*k;
+    p.x+=p.vx*dt; p.y+=p.vy*dt;
+  }
+  for(let i=0;i<g.players.length;i++){
+    const a=g.players[i]; if(!a.alive) continue;
+    for(let j=i+1;j<g.players.length;j++){
+      const b=g.players[j]; if(!b.alive) continue;
+      let dx=b.x-a.x, dy=b.y-a.y, d=Math.hypot(dx,dy);
+      const min=CFG.playerR*2;
+      if(d<min){
+        if(d<0.01){dx=1;dy=0;d=1;}
+        const push=(min-d)/2; dx/=d; dy/=d;
+        a.x-=dx*push;a.y-=dy*push;b.x+=dx*push;b.y+=dy*push;
+      }
+    }
+  }
+  for(const p of g.players) if(p.alive) wallPush(p);
+}
+
+function observe(g,dt){
+  for(const p of g.players){
+    if(!p.alive||!p.bot) continue;
+    for(const q of g.players){
+      if(q===p||!q.alive) continue;
+      if(los(p.x,p.y,q.x,q.y)){
+        p.bot.seenRoom[q.id]=roomOf(q.x,q.y);
+        p.bot.seenT[q.id]=g.time;
+      }
+    }
+    for(let j=0;j<p.bot.sus.length;j++) p.bot.sus[j]*=Math.pow(0.994,dt);
+  }
+}
+function watchersOf(g,q){
+  let n=0;
+  for(const o of g.players){
+    if(!o.alive||o.id===q.id||o.killer) continue;
+    if(los(o.x,o.y,q.x,q.y)) n++;
+  }
+  return n;
+}
+
+/* --- the bell: one true thing, unless a killer spends a lie --- */
+function ringBell(g){
+  g.bells++;
+  const alive=g.players.filter(p=>p.alive);
+  const kinds=[];
+  // ALONE: someone with no eyes on them
+  const lonely=alive.filter(p=>watchersOf(g,p)===0);
+  if(lonely.length>0) kinds.push('alone');
+  // COLD: an undiscovered body whose killer still lives — the bell knows who
+  const cold=g.bodies.filter(b=>!b.found&&g.players[b.by].alive);
+  if(cold.length>0) kinds.push('cold');
+  // GUILT: room of a living killer
+  const liveKillers=alive.filter(p=>p.killer);
+  if(liveKillers.length>0) kinds.push('guilt');
+  if(kinds.length===0){ g.events.push({t:'bell',kind:'silent'}); return; }
+  const kind=kinds[(g.rand()*kinds.length)|0];
+  let subject=-1, room=-1, tampered=false;
+
+  if(kind==='alone'){
+    subject=lonely[(g.rand()*lonely.length)|0].id;
+  } else if(kind==='cold'){
+    const b=cold[(g.rand()*cold.length)|0];
+    subject=b.by; // the bell names the killer — unless they gag it
+  } else {
+    const k=liveKillers[(g.rand()*liveKillers.length)|0];
+    room=roomOf(k.x,k.y);
+  }
+  // tampering: a named killer (or exposed room) spends a token to redirect the bell
+  if(kind!=='guilt'&&subject>=0&&g.players[subject].killer&&g.players[subject].tokens>0){
+    g.players[subject].tokens--;
+    const inns=alive.filter(p=>!p.killer&&p.id!==subject);
+    if(inns.length>0){ subject=inns[(g.rand()*inns.length)|0].id; tampered=true; }
+  } else if(kind==='guilt'){
+    const exposed=liveKillers.filter(k=>roomOf(k.x,k.y)===room&&k.tokens>0);
+    if(exposed.length>0&&g.rand()<0.85){
+      exposed[0].tokens--;
+      let r2=(g.rand()*9)|0;
+      if(r2===room) r2=(r2+1)%9;
+      room=r2; tampered=true;
+    }
+  }
+  // the flock believes the bell — but a gagged bell rings sour, and fools no one
+  if(!tampered){
+    if(kind==='guilt'){
+      for(const p of g.players){
+        if(!p.bot||!p.alive) continue;
+        for(const q of g.players){
+          if(q.id===p.id||!q.alive) continue;
+          if(p.bot.seenRoom[q.id]===room&&g.time-p.bot.seenT[q.id]<10) p.bot.sus[q.id]+=0.4*p.bot.wg;
+        }
+      }
+    } else if(subject>=0){
+      const w8=kind==='cold'?1.2:0.3;
+      for(const p of g.players){
+        if(!p.bot||!p.alive||p.id===subject) continue;
+        // alibi: if I just saw them with my own eyes, I don't believe the bell
+        if(g.time-p.bot.seenT[subject]<5&&p.bot.seenRoom[subject]===roomOf(p.x,p.y)) continue;
+        p.bot.sus[subject]+=w8*p.bot.wg;
+      }
+    }
+  }
+  g.events.push({t:'bell',kind:kind,subject:subject,room:room,tampered:tampered});
+}
+
+function doKill(g,killer,victim){
+  victim.alive=false; g.alive--;
+  killer.killCD=CFG.killCD;
+  g.lastKillT=g.time;
+  // the ground remembers who stood in reach
+  const nbrs=[];
+  for(const q of g.players){
+    if(!q.alive||q.id===victim.id) continue;
+    if(Math.hypot(q.x-victim.x,q.y-victim.y)<130) nbrs.push(q.id);
+  }
+  g.bodies.push({x:victim.x,y:victim.y,id:victim.id,found:false,by:killer.id,nbrs:nbrs});
+  g.events.push({t:'kill',x:victim.x,y:victim.y,id:victim.id});
+  for(const w of g.players){
+    if(!w.alive||w===killer||w.killer) continue;
+    if(w.bot&&los(w.x,w.y,victim.x,victim.y)&&los(w.x,w.y,killer.x,killer.y)){
+      w.bot.sus[killer.id]+=10;
+    }
+  }
+  checkWin(g);
+}
+
+function discoveries(g){
+  for(const body of g.bodies){
+    if(body.found) continue;
+    for(const p of g.players){
+      if(!p.alive) continue;
+      if(p.bot&&p.killer&&g.rand()>0.006) continue;
+      if(Math.hypot(p.x-body.x,p.y-body.y)<CFG.bodyRange&&los(p.x,p.y,body.x,body.y)){
+        body.found=true;
+        startMeeting(g,body,p.id);
+        return;
+      }
+    }
+  }
+}
+
+function startMeeting(g,body,reporter){
+  g.phase='meeting';
+  g.meet={t:CFG.meetT, body:body.id, reporter:reporter, resolved:false};
+  const alive=g.players.filter(p=>p.alive);
+  for(let k=0;k<alive.length;k++){
+    const a=k/alive.length*Math.PI*2-Math.PI/2;
+    alive[k].x=Math.cos(a)*130; alive[k].y=Math.sin(a)*130;
+    alive[k].vx=0;alive[k].vy=0;
+    alive[k].vote=-2;
+    if(alive[k].bot) alive[k].bot.voteT=alive[k].killer?0.4+g.rand()*0.6:0.8+g.rand()*2.4;
+  }
+  const brm=roomOf(body.x,body.y);
+  for(const p of g.players){
+    if(!p.bot||!p.alive) continue;
+    for(const id of body.nbrs){
+      if(id===p.id||!g.players[id].alive) continue;
+      if(g.rand()<0.85) p.bot.sus[id]+=1.1*p.bot.wp;
+    }
+    for(const q of g.players){
+      if(q.id===p.id||!q.alive) continue;
+      if(p.bot.seenRoom[q.id]===brm&&g.time-p.bot.seenT[q.id]<12){
+        if(g.rand()<0.5) p.bot.sus[q.id]+=0.4*p.bot.wp;
+      }
+    }
+    p.bot.sus[reporter]+=0.2;
+  }
+  g.events.push({t:'meet',body:body.id,reporter:reporter});
+}
+function meetingStep(g,dt,input){
+  const m=g.meet;
+  m.t-=dt;
+  const alive=g.players.filter(p=>p.alive);
+  if(input&&typeof input.point!=='undefined'&&g.humanIndex>=0){
+    const h=g.players[g.humanIndex];
+    if(h.alive&&input.point!==null){
+      if(h.vote!==input.point){ h.vote=input.point; g.events.push({t:'point',id:h.id}); }
+    }
+  }
+  for(const p of alive){
+    if(!p.bot) continue;
+    p.bot.voteT-=dt;
+    if(p.bot.voteT>0) continue;
+    p.bot.voteT=p.killer?0.9+g.rand()*0.8:1.4+g.rand()*1.6;
+    let target=-1;
+    if(p.killer){
+      const mate=alive.find(q=>q.killer&&q.id!==p.id);
+      if(mate&&mate.vote>=0&&!g.players[mate.vote].killer) target=mate.vote;
+      else {
+        let best=-1,bs=-1;
+        for(const q of alive){ if(q.id!==p.id&&!q.killer&&p.bot.sus[q.id]>bs){bs=p.bot.sus[q.id];best=q.id;} }
+        target=best;
+      }
+    } else {
+      let best=-1,bs=p.bot.pth;
+      for(const q of alive){ if(q.id!==p.id&&p.bot.sus[q.id]>bs){bs=p.bot.sus[q.id];best=q.id;} }
+      if(best<0){
+        const tally={};
+        for(const q of alive) if(q.vote>=0&&q.vote!==p.id) tally[q.vote]=(tally[q.vote]||0)+1;
+        let lead=-1,lc=0,sec=-1,scnt=0;
+        for(const k in tally){
+          if(tally[k]>lc){sec=lead;scnt=lc;lc=tally[k];lead=+k;}
+          else if(tally[k]>scnt){scnt=tally[k];sec=+k;}
+        }
+        if(lead>=0&&lc>=2&&g.rand()<0.3) target=(sec>=0&&g.rand()<0.4)?sec:lead;
+        else target=-1;
+      } else target=best;
+    }
+    if(target!==p.vote&&target!==p.id){ p.vote=target; g.events.push({t:'point',id:p.id}); }
+  }
+  if(m.t<=0&&!m.resolved){
+    m.resolved=true;
+    const tally={};
+    for(const p of alive) if(p.vote>=0) tally[p.vote]=(tally[p.vote]||0)+1;
+    let first=-1,fc=0,second=0;
+    for(const k in tally){
+      if(tally[k]>fc){second=fc;fc=tally[k];first=+k;}
+      else if(tally[k]>second) second=tally[k];
+    }
+    const bar=Math.max(2,Math.ceil(alive.length*0.45));
+    if(first>=0&&fc>=bar&&fc>second) eject(g,first);
+    else { g.events.push({t:'noverdict'}); endMeeting(g); }
+  }
+}
+function eject(g,id){
+  const p=g.players[id];
+  p.alive=false; g.alive--;
+  g.events.push({t:'eject',id:id,wasKiller:p.killer,x:p.x,y:p.y});
+  if(!p.killer){
+    for(const q of g.players){
+      if(!q.bot||!q.alive) continue;
+      for(const r of g.players){
+        if(r.alive&&r.vote===id&&r.id!==q.id) q.bot.sus[r.id]+=0.8;
+      }
+    }
+  }
+  checkWin(g);
+  if(!g.over) endMeeting(g);
+}
+function endMeeting(g){
+  g.phase='free'; g.meet=null;
+  for(const p of g.players){
+    p.vote=-2;
+    if(p.bot){
+      p.bot.wt=0;
+      for(let j=0;j<p.bot.sus.length;j++) p.bot.sus[j]*=0.6;
+    }
+  }
+}
+function checkWin(g){
+  if(g.over) return;
+  const kAlive=g.players.filter(p=>p.alive&&p.killer).length;
+  const innocents=g.players.filter(p=>p.alive&&!p.killer).length;
+  if(kAlive===0){ g.over=true; g.winners='innocent'; g.winReason='THE KILLERS WERE FOUND.'; g.events.push({t:'end',winners:'innocent'}); }
+  else if(innocents<=kAlive){ g.over=true; g.winners='killer'; g.winReason='THE BELL RINGS FOR NO ONE.'; g.events.push({t:'end',winners:'killer'}); }
+  else if(g.time>CFG.timeCap){ g.over=true; g.winners='innocent'; g.winReason='THE KILLERS STARVED.'; g.events.push({t:'end',winners:'innocent'}); }
+}
+
+function botsThink(g,dt){
+  for(const p of g.players){
+    if(!p.alive||!p.bot) continue;
+    const b=p.bot;
+    b.think-=dt;
+    if(b.think>0) continue;
+    b.think=0.25+g.rand()*0.2;
+    if(p.killer){
+      if(p.killCD<=0){
+        let v=null,vw=1e9,vd=1e9;
+        for(const q of g.players){
+          if(!q.alive||q.id===p.id||q.killer) continue;
+          const wct=watchersOf(g,q);
+          const d=Math.hypot(q.x-p.x,q.y-p.y);
+          if(wct<vw||(wct===vw&&d<vd)){vw=wct;vd=d;v=q;}
+        }
+        if(v){
+          p.tx=v.x; p.ty=v.y;
+          if(Math.hypot(v.x-p.x,v.y-p.y)<CFG.killRange){
+            const innAlive=g.players.filter(q=>q.alive&&!q.killer).length;
+            const kAlive=g.players.filter(q=>q.alive&&q.killer).length;
+            const desperate=innAlive<=kAlive+1||g.time-g.lastKillT>90;
+            let seen=false;
+            if(!desperate){
+              for(const w of g.players){
+                if(!w.alive||w.id===p.id||w.id===v.id) continue;
+                if(los(w.x,w.y,v.x,v.y)||los(w.x,w.y,p.x,p.y)){seen=true;break;}
+              }
+            }
+            if(!seen){
+              doKill(g,p,v);
+              p.fleeT=4;
+              let fr=0,fd=-1;
+              for(let rm=0;rm<9;rm++){
+                const rc2=roomCenter(rm);
+                const d2=Math.hypot(rc2.x-p.x,rc2.y-p.y);
+                if(d2>fd){fd=d2;fr=rm;}
+              }
+              const rc=roomCenter(fr);
+              p.tx=rc.x; p.ty=rc.y;
+            }
+          }
+          continue;
+        }
+      }
+      if(g.rand()<0.3){
+        const rm=g.rand()<0.6?g.shiftRoom:(g.rand()*9)|0;
+        const rc=roomCenter(rm);
+        p.tx=rc.x+(g.rand()-0.5)*90; p.ty=rc.y+(g.rand()-0.5)*90;
+      }
+      continue;
+    }
+    // innocents: 'visible' bots deliberately stay watched before the bell
+    if(b.per==='visible'&&g.bellT<6){
+      let bud=null,bd=1e9;
+      for(const q of g.players){
+        if(!q.alive||q.id===p.id) continue;
+        const d=Math.hypot(q.x-p.x,q.y-p.y);
+        if(d<bd){bd=d;bud=q;}
+      }
+      if(bud){ p.tx=bud.x+(g.rand()-0.5)*60; p.ty=bud.y+(g.rand()-0.5)*60; continue; }
+    }
+    if(b.per==='buddy'){
+      let bud=null,bd=1e9;
+      for(const q of g.players){
+        if(!q.alive||q.id===p.id) continue;
+        const d=Math.hypot(q.x-p.x,q.y-p.y);
+        if(d<bd){bd=d;bud=q;}
+      }
+      if(bud){ p.tx=bud.x+(g.rand()-0.5)*60; p.ty=bud.y+(g.rand()-0.5)*60; continue; }
+    } else if(b.per==='loner'){
+      let ax=0,ay=0;
+      for(const q of g.players){
+        if(!q.alive||q.id===p.id) continue;
+        const dx=p.x-q.x, dy=p.y-q.y, d=Math.max(1,Math.hypot(dx,dy));
+        if(d<200){ ax+=dx/d*(200-d); ay+=dy/d*(200-d); }
+      }
+      if(Math.hypot(ax,ay)>4){ p.tx=p.x+ax; p.ty=p.y+ay; continue; }
+    }
+    b.wt-=0.3;
+    if(b.wt<=0||Math.hypot(b.wx-p.x,b.wy-p.y)<30){
+      if(g.rand()<0.4){ b.wt=1.2+g.rand()*1.5; b.wx=p.x; b.wy=p.y; }
+      else {
+        b.wt=3+g.rand()*3;
+        const rm=g.rand()<0.6?g.shiftRoom:(g.rand()*9)|0;
+        const rc=roomCenter(rm);
+        b.wx=rc.x+(g.rand()-0.5)*90; b.wy=rc.y+(g.rand()-0.5)*90;
+      }
+    }
+    p.tx=b.wx; p.ty=b.wy;
+  }
+}
+
+function step(g,dt,input){
+  if(g.over) return;
+  g.time+=dt;
+  if(g.phase==='reveal'){
+    g.phaseT-=dt;
+    if(g.phaseT<=0) g.phase='free';
+    return;
+  }
+  if(g.phase==='meeting'){
+    meetingStep(g,dt,input);
+    if(g.events.length>500) g.events.splice(0,400);
+    return;
+  }
+  for(const p of g.players) if(p.alive) p.killCD-=dt;
+  g.bellT-=dt;
+  if(g.bellT<=0){ g.bellT=CFG.bellEvery; ringBell(g); }
+  if(input&&g.humanIndex>=0){
+    const h=g.players[g.humanIndex];
+    if(h.alive){
+      h.tx=input.x; h.ty=input.y;
+      if(input.act&&h.killer&&h.killCD<=0){
+        let v=null,vd=CFG.killRange;
+        for(const q of g.players){
+          if(!q.alive||q.id===h.id) continue;
+          const d=Math.hypot(q.x-h.x,q.y-h.y);
+          if(d<vd){vd=d;v=q;}
+        }
+        if(v) doKill(g,h,v);
+      }
+    }
+  }
+  g.shiftT-=dt;
+  if(g.shiftT<=0){ g.shiftT=12+g.rand()*6; g.shiftRoom=(g.rand()*9)|0; }
+  botsThink(g,dt);
+  integrate(g,dt);
+  observe(g,dt);
+  discoveries(g);
+  checkWin(g);
+  if(g.events.length>500) g.events.splice(0,400);
+}
+
+globalThis.__SIM__={CFG:CFG,createGame:createGame,step:step,los:los};
+
+/* ------------------------- BROWSER SHELL ----------------------------- */
+if (typeof window!=='undefined') (function(){
+  const cv=document.getElementById('c'), ctx=cv.getContext('2d');
+  const COL={bg:'#07070a',fg:'#f2f3f5',red:'#ff3346',amber:'#ffb02e'};
+  const PCOLS=['#f2f3f5','#4fd1ff','#3dffc0','#8aff5a','#ffd24f','#ff9e4a','#ff7ad9','#b48bff'];
+  function withA(hex,a){
+    const r=parseInt(hex.slice(1,3),16),g2=parseInt(hex.slice(3,5),16),b=parseInt(hex.slice(5,7),16);
+    return 'rgba('+r+','+g2+','+b+','+a+')';
+  }
+  const NAMES=['WHITE','SKY','TEAL','GREEN','GOLD','ORANGE','PINK','VIOLET'];
+  const L=(CFG.half+55)*2;
+  let W=0,H=0,DPR=1,SC=1;
+  function resize(){
+    DPR=Math.min(2,window.devicePixelRatio||1);
+    W=window.innerWidth;H=window.innerHeight;
+    cv.width=W*DPR;cv.height=H*DPR;
+    cv.style.width=W+'px';cv.style.height=H+'px';
+    SC=Math.min(W,H)/L;
+  }
+  window.addEventListener('resize',resize);resize();
+
+  let mode='title', g=createGame((Math.random()*1e9)|0,-1), overT=0, attractWait=0;
+  const fx={rings:[],flash:0,shake:0,banner:null,bannerT:0,roomGlow:-1,roomGlowT:0,bellPulse:0};
+  const memory={};
+  let actQueued=false, pointQueued=null;
+
+  const ptr={x:0,y:0,has:false}; const keys={};
+  function toLogical(cx,cy){return{x:(cx-W/2)/SC,y:(cy-H/2)/SC};}
+  window.addEventListener('pointermove',e=>{const p=toLogical(e.clientX,e.clientY);ptr.x=p.x;ptr.y=p.y;ptr.has=true;});
+  window.addEventListener('pointerdown',e=>{
+    ensureAudio();
+    const p=toLogical(e.clientX,e.clientY);ptr.x=p.x;ptr.y=p.y;ptr.has=true;
+    if(mode==='title'){ newGame(); return; }
+    if(mode==='over'&&overT>0.5){ newGame(); return; }
+    if(mode==='play'&&g.phase==='meeting'&&g.humanIndex>=0&&g.players[g.humanIndex].alive){
+      let hit=null;
+      for(const q of g.players){
+        if(!q.alive||q.id===g.humanIndex) continue;
+        if(Math.hypot(q.x-p.x,q.y-p.y)<26){hit=q.id;break;}
+      }
+      pointQueued=hit===null?-1:hit;
+    }
+  });
+  window.addEventListener('contextmenu',e=>e.preventDefault());
+  const KEYMAP={ArrowUp:'up',KeyW:'up',ArrowDown:'down',KeyS:'down',ArrowLeft:'left',KeyA:'left',ArrowRight:'right',KeyD:'right'};
+  window.addEventListener('keydown',e=>{
+    ensureAudio();
+    if(KEYMAP[e.code]){keys[KEYMAP[e.code]]=true;e.preventDefault();}
+    if(e.code==='KeyM'){muted=!muted;}
+    if(e.code==='Space'||e.code==='Enter'){
+      e.preventDefault();
+      if(mode==='title') newGame();
+      else if(mode==='over'&&overT>0.5) newGame();
+      else if(mode==='play') actQueued=true;
+    }
+  });
+  window.addEventListener('keyup',e=>{if(KEYMAP[e.code])keys[KEYMAP[e.code]]=false;});
+
+  function newGame(){
+    g=createGame((Math.random()*1e9)|0,0);
+    mode='play';overT=0;
+    fx.rings.length=0;fx.flash=0;fx.shake=0;fx.banner=null;fx.roomGlow=-1;
+    for(const k in memory) delete memory[k];
+    ptr.has=false;actQueued=false;pointQueued=null;
+  }
+
+  let AC=null,master=null,muted=false;
+  function ensureAudio(){
+    if(AC) return;
+    try{AC=new (window.AudioContext||window.webkitAudioContext)();
+      master=AC.createGain();master.gain.value=0.5;master.connect(AC.destination);
+    }catch(e){}
+  }
+  function tone(f,dur,type,vol,slide,when){
+    if(!AC||muted) return;
+    try{
+      const t0=AC.currentTime+(when||0);
+      const o=AC.createOscillator(),gn=AC.createGain();
+      o.type=type||'sine';o.frequency.setValueAtTime(f,t0);
+      if(slide)o.frequency.exponentialRampToValueAtTime(Math.max(1,slide),t0+dur);
+      gn.gain.setValueAtTime(vol,t0);
+      gn.gain.exponentialRampToValueAtTime(0.0001,t0+dur);
+      o.connect(gn);gn.connect(master);
+      o.start(t0);o.stop(t0+dur+0.02);
+    }catch(e){}
+  }
+  function bellSound(){
+    tone(220,1.6,'sine',0.16,180);
+    tone(440,1.2,'sine',0.08,392);
+    tone(660,0.8,'sine',0.04,600);
+  }
+
+  function humanSees(x,y){
+    if(g.humanIndex<0) return true;
+    const h=g.players[g.humanIndex];
+    if(!h.alive||g.over||g.phase==='meeting') return true;
+    return los(h.x,h.y,x,y);
+  }
+  function banner(str,col,t){ fx.banner={str:str,col:col}; fx.bannerT=t||2.4; }
+
+  function drainEvents(silent){
+    for(const ev of g.events){
+      if(ev.t==='kill'){
+        if(humanSees(ev.x,ev.y)){
+          fx.rings.push({x:ev.x,y:ev.y,t:0,life:0.5,col:'#ff3346'});
+          if(!silent) tone(120,0.2,'triangle',0.14,45);
+        }
+        if(g.humanIndex>=0&&ev.id===g.humanIndex){
+          fx.flash=0.8; fx.shake=1;
+          if(!silent) tone(65,0.5,'sine',0.3,30);
+        }
+      }
+      else if(ev.t==='bell'){
+        fx.bellPulse=1;
+        if(!silent){ bellSound(); if(ev.tampered) tone(233,1.4,'sine',0.14,190); }
+        if(ev.tampered) banner('THE BELL RINGS SOUR — SOMEONE GAGGED IT.','rgba(255,51,70,0.95)',3.4);
+        else if(ev.kind==='alone') banner('THE BELL: '+NAMES[ev.subject]+' WAS ALONE.',withA(PCOLS[ev.subject],0.95),3.4);
+        else if(ev.kind==='cold') banner('THE BELL: '+NAMES[ev.subject]+' LEFT SOMETHING COLD.',withA(PCOLS[ev.subject],0.95),3.4);
+        else if(ev.kind==='guilt'){ banner('THE BELL: GUILT IS IN '+ROOMS[ev.room]+'.','rgba(255,51,70,0.95)',3.4); fx.roomGlow=ev.room; fx.roomGlowT=3.2; }
+        else banner('THE BELL SAYS NOTHING.','rgba(242,243,245,0.6)',2);
+      }
+      else if(ev.t==='meet'){
+        banner(NAMES[ev.body]+' IS DEAD',PCOLS[ev.body],2.6);
+        if(!silent){tone(392,0.3,'square',0.10);tone(261,0.5,'square',0.10,0,0.25);}
+      }
+      else if(ev.t==='point'){ if(!silent) tone(700,0.03,'square',0.04); }
+      else if(ev.t==='eject'){
+        fx.rings.push({x:ev.x,y:ev.y,t:0,life:0.5,col:PCOLS[ev.id]});
+        banner(NAMES[ev.id]+(ev.wasKiller?' WAS A KILLER.':' WAS INNOCENT.'),ev.wasKiller?'#ff3346':PCOLS[ev.id],3);
+        if(!silent) tone(196,0.4,'sawtooth',0.12,60);
+      }
+      else if(ev.t==='noverdict'){
+        banner('NO VERDICT.','rgba(242,243,245,0.8)',2);
+        if(!silent) tone(150,0.3,'sine',0.10,90);
+      }
+      else if(ev.t==='end'){
+        if(!silent){
+          const humanKiller=g.humanIndex>=0&&g.players[g.humanIndex].killer;
+          const won=(ev.winners==='killer')===humanKiller;
+          if(won)[440,554,659,880].forEach((f,i)=>tone(f,0.18,'sine',0.13,0,i*0.09));
+          else tone(98,0.6,'sine',0.15,55);
+        }
+      }
+    }
+    g.events.length=0;
+  }
+
+  let last=performance.now();
+  function frame(now){
+    const dt=Math.min(0.05,(now-last)/1000);last=now;
+    update(dt);draw();
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+
+  function update(dt){
+    fx.flash=Math.max(0,fx.flash-dt*2.2);
+    fx.shake=Math.max(0,fx.shake-dt*4);
+    fx.bannerT=Math.max(0,fx.bannerT-dt);
+    fx.roomGlowT=Math.max(0,fx.roomGlowT-dt);
+    fx.bellPulse=Math.max(0,fx.bellPulse-dt*0.8);
+    for(const r of fx.rings)r.t+=dt;
+    fx.rings=fx.rings.filter(r=>r.t<r.life);
+
+    if(mode==='title'){
+      step(g,dt,null);
+      if(g.over){attractWait+=dt;if(attractWait>1.6){g=createGame((Math.random()*1e9)|0,-1);attractWait=0;}}
+      drainEvents(true);
+      return;
+    }
+    let input=null;
+    const h=g.humanIndex>=0?g.players[g.humanIndex]:null;
+    if(mode==='play'&&h&&h.alive){
+      if(g.phase==='meeting'){
+        input={point:pointQueued}; pointQueued=null;
+      } else {
+        let x=h.x,y=h.y;
+        if(keys.up||keys.down||keys.left||keys.right){
+          const vx=(keys.right?1:0)-(keys.left?1:0),vy=(keys.down?1:0)-(keys.up?1:0);
+          x=h.x+vx*600;y=h.y+vy*600;
+        } else if(ptr.has){x=ptr.x;y=ptr.y;}
+        input={x:x,y:y,act:actQueued};
+        actQueued=false;
+      }
+    } else actQueued=false;
+    step(g,dt,input);
+    if(h&&h.alive&&g.phase==='free'){
+      for(const q of g.players){
+        if(q.id===g.humanIndex) continue;
+        if(q.alive&&los(h.x,h.y,q.x,q.y)) memory[q.id]={x:q.x,y:q.y,t:0};
+      }
+    }
+    for(const k in memory) memory[k].t+=dt;
+    drainEvents(false);
+    if(g.over&&mode==='play'){ mode='over'; overT=0; }
+    if(mode==='over') overT+=dt;
+  }
+
+  function text(str,x,y,size,color,weight,spacing){
+    ctx.fillStyle=color;
+    ctx.font=(weight||400)+' '+size+'px ui-monospace, Menlo, Consolas, monospace';
+    ctx.textAlign='center';ctx.textBaseline='middle';
+    try{ctx.letterSpacing=(spacing||0)+'px';}catch(e){}
+    ctx.fillText(str,x,y);
+    try{ctx.letterSpacing='0px';}catch(e){}
+  }
+
+  function drawScene(){
+    ctx.save();
+    const shx=(Math.random()-0.5)*fx.shake*7,shy=(Math.random()-0.5)*fx.shake*7;
+    ctx.translate(W/2+shx,H/2+shy);
+    ctx.scale(SC,SC);
+    const h=g.humanIndex>=0?g.players[g.humanIndex]:null;
+    const omni=!h||!h.alive||g.over||g.phase==='meeting'||mode==='title';
+
+    ctx.fillStyle='rgba(242,243,245,0.02)';
+    ctx.fillRect(-CFG.half,-CFG.half,CFG.half*2,CFG.half*2);
+    // accused room glow
+    if(fx.roomGlow>=0&&fx.roomGlowT>0){
+      const rc=roomCenter(fx.roomGlow);
+      const a=Math.min(0.5,fx.roomGlowT)*0.22*(0.6+0.4*Math.sin(g.time*10));
+      ctx.fillStyle='rgba(255,51,70,'+a+')';
+      ctx.fillRect(rc.x-100,rc.y-100,200,200);
+    }
+    ctx.strokeStyle='rgba(242,243,245,0.5)';ctx.lineWidth=3;
+    for(const w of WALLS){
+      ctx.beginPath();ctx.moveTo(w.x1,w.y1);ctx.lineTo(w.x2,w.y2);ctx.stroke();
+    }
+    // bell pulse ripple
+    if(fx.bellPulse>0){
+      const q=1-fx.bellPulse;
+      ctx.strokeStyle='rgba(255,176,46,'+(fx.bellPulse*0.5)+')';
+      ctx.lineWidth=3;
+      ctx.beginPath();ctx.arc(0,0,q*CFG.half*1.4+20,0,7);ctx.stroke();
+    }
+
+    if(g.phase!=='meeting'){
+      if(!omni){
+        for(const k in memory){
+          const m=memory[k];
+          if(m.t>4) continue;
+          const q=g.players[k];
+          if(q.alive&&los(h.x,h.y,q.x,q.y)) continue;
+          ctx.fillStyle=withA(PCOLS[k],0.20*(1-m.t/4));
+          ctx.beginPath();ctx.arc(m.x,m.y,CFG.playerR,0,7);ctx.fill();
+        }
+      }
+      for(const b of g.bodies){
+        if(!omni&&!los(h.x,h.y,b.x,b.y)) continue;
+        ctx.strokeStyle=withA(PCOLS[b.id],0.9);ctx.lineWidth=2;
+        ctx.beginPath();ctx.arc(b.x,b.y,CFG.playerR,0,7);ctx.stroke();
+        ctx.beginPath();
+        ctx.moveTo(b.x-5,b.y-5);ctx.lineTo(b.x+5,b.y+5);
+        ctx.moveTo(b.x+5,b.y-5);ctx.lineTo(b.x-5,b.y+5);
+        ctx.stroke();
+      }
+      for(const p of g.players){
+        if(!p.alive) continue;
+        const vis=omni||p.id===g.humanIndex||los(h.x,h.y,p.x,p.y);
+        if(!vis) continue;
+        if(p.human){
+          ctx.fillStyle='rgba(242,243,245,0.13)';
+          ctx.beginPath();ctx.arc(p.x,p.y,CFG.playerR+7,0,7);ctx.fill();
+        }
+        ctx.fillStyle=PCOLS[p.id];
+        ctx.beginPath();ctx.arc(p.x,p.y,CFG.playerR,0,7);ctx.fill();
+        if(h&&h.alive&&h.killer&&h.killCD<=0&&p.id!==g.humanIndex){
+          if(Math.hypot(p.x-h.x,p.y-h.y)<CFG.killRange){
+            ctx.strokeStyle='rgba(255,51,70,0.9)';ctx.lineWidth=1.5;
+            ctx.beginPath();ctx.arc(p.x,p.y,CFG.playerR+5,0,7);ctx.stroke();
+          }
+        }
+      }
+    } else {
+      ctx.fillStyle='rgba(7,7,10,0.5)';
+      ctx.fillRect(-CFG.half,-CFG.half,CFG.half*2,CFG.half*2);
+      const q=g.meet.t/CFG.meetT;
+      ctx.strokeStyle='rgba(255,51,70,0.8)';ctx.lineWidth=3;
+      ctx.beginPath();ctx.arc(0,0,44,-Math.PI/2,-Math.PI/2+Math.PI*2*q);ctx.stroke();
+      text('POINT',0,-2,13,'rgba(242,243,245,0.6)',600,2);
+      for(const p of g.players){
+        if(!p.alive||p.vote<0) continue;
+        const t=g.players[p.vote];
+        const dx=t.x-p.x, dy=t.y-p.y, d=Math.hypot(dx,dy);
+        const ux=dx/d, uy=dy/d;
+        const x1=p.x+ux*16, y1=p.y+uy*16, x2=t.x-ux*20, y2=t.y-uy*20;
+        ctx.strokeStyle=withA(PCOLS[p.id],0.55);ctx.lineWidth=2;
+        ctx.beginPath();ctx.moveTo(x1,y1);ctx.lineTo(x2,y2);ctx.stroke();
+        ctx.fillStyle=withA(PCOLS[p.id],0.9);
+        ctx.beginPath();
+        ctx.moveTo(x2+ux*8,y2+uy*8);
+        ctx.lineTo(x2-uy*4,y2+ux*4);
+        ctx.lineTo(x2+uy*4,y2-ux*4);
+        ctx.fill();
+      }
+      const tally={};
+      for(const p of g.players) if(p.alive&&p.vote>=0) tally[p.vote]=(tally[p.vote]||0)+1;
+      for(const p of g.players){
+        if(!p.alive) continue;
+        if(p.human){
+          ctx.fillStyle='rgba(242,243,245,0.13)';
+          ctx.beginPath();ctx.arc(p.x,p.y,CFG.playerR+8,0,7);ctx.fill();
+        }
+        ctx.fillStyle=PCOLS[p.id];
+        ctx.beginPath();ctx.arc(p.x,p.y,CFG.playerR+2,0,7);ctx.fill();
+        if(tally[p.id]) text(''+tally[p.id],p.x,p.y-26,13,'rgba(255,51,70,0.95)',600,0);
+      }
+      text('CLICK A PLAYER TO ACCUSE · CLICK EMPTY SPACE TO WITHDRAW',0,CFG.half-28,11,'rgba(242,243,245,0.45)',400,1);
+    }
+
+    for(const r of fx.rings){
+      const q2=r.t/r.life;
+      ctx.strokeStyle=withA(r.col,(1-q2)*0.85);
+      ctx.lineWidth=2;
+      ctx.beginPath();ctx.arc(r.x,r.y,CFG.playerR+q2*30,0,7);ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  function draw(){
+    ctx.setTransform(DPR,0,0,DPR,0,0);
+    ctx.fillStyle=COL.bg;ctx.fillRect(0,0,W,H);
+    drawScene();
+    if(fx.flash>0){ctx.fillStyle='rgba(255,255,255,'+(fx.flash*0.3)+')';ctx.fillRect(0,0,W,H);}
+    const cx=W/2;
+    const h=g.humanIndex>=0?g.players[g.humanIndex]:null;
+
+    if(mode==='title'){
+      ctx.fillStyle='rgba(7,7,10,0.78)';ctx.fillRect(0,0,W,H);
+      const ts=Math.min(66,W/11);
+      text('THE BELL',cx,H*0.32,ts,COL.fg,600,ts*0.28);
+      ctx.fillStyle=COL.amber;
+      ctx.fillRect(cx-ts*2.1,H*0.32+ts*0.72,ts*4.2,2);
+      text('TWO KILLERS AMONG YOU. EVERY HALF MINUTE, THE BELL',cx,H*0.32+ts*1.15,Math.min(15,W/34),'rgba(242,243,245,0.85)',400,1.5);
+      text('TELLS ONE TRUE THING — UNLESS A KILLER SPENDS A LIE.',cx,H*0.32+ts*1.15+24,Math.min(15,W/36),'rgba(255,176,46,0.95)',400,1);
+      text('TWO LIES EACH. AFTER THAT, THE BELL ONLY TELLS THE TRUTH.',cx,H*0.32+ts*1.15+48,Math.min(13,W/40),'rgba(242,243,245,0.55)',400,1);
+      const bl=0.55+0.4*Math.sin(performance.now()/380);
+      text('CLICK TO ENTER',cx,H*0.66,17,'rgba(242,243,245,'+bl+')',600,3);
+      text('MOVE — MOUSE / WASD      SPACE — KILL (KILLERS)      M — SOUND',cx,H*0.66+34,11,'rgba(242,243,245,0.4)',400,1);
+      return;
+    }
+
+    if(mode==='play'&&g.phase==='reveal'&&h){
+      ctx.fillStyle='rgba(7,7,10,0.82)';ctx.fillRect(0,0,W,H);
+      if(h.killer){
+        const mate=g.killers.filter(k=>k!==g.humanIndex)[0];
+        text('YOU ARE A KILLER',cx,H*0.42,Math.min(40,W/14),COL.red,600,4);
+        text('YOUR PARTNER IS '+NAMES[mate]+'.',cx,H*0.42+40,15,withA(PCOLS[mate],0.95),600,2);
+        text('THE BELL WILL LIE FOR YOU TWICE. AFTER THAT, IT NAMES YOU.',cx,H*0.42+66,12,'rgba(242,243,245,0.7)',400,1);
+      } else {
+        text('YOU ARE INNOCENT',cx,H*0.42,Math.min(40,W/14),COL.fg,600,4);
+        text('BE SEEN WHEN IT RINGS. BELIEVE THE BELL — MOSTLY.',cx,H*0.42+40,13,'rgba(242,243,245,0.7)',400,1.5);
+      }
+      return;
+    }
+
+    if(fx.bannerT>0&&fx.banner) text(fx.banner.str,cx,H*0.14,Math.min(20,W/26),fx.banner.col,600,2);
+    if(!g.over){
+      text(g.alive+' ALIVE   ·   BELL IN '+Math.ceil(g.bellT)+'S',cx,26,12,g.bellT<5?'rgba(255,176,46,0.9)':'rgba(242,243,245,0.5)',400,1.5);
+      if(h&&h.alive&&h.killer&&g.phase==='free'){
+        text((h.killCD<=0?'READY':'COOLING '+Math.ceil(h.killCD)+'S')+'   ·   LIES LEFT: '+h.tokens,cx,H-28,13,'rgba(255,51,70,0.8)',600,1.5);
+      } else if(h&&!h.alive){
+        text('DEAD · WATCHING THE LIVING LIE',cx,H-28,12,'rgba(255,51,70,0.8)',400,1.5);
+      }
+    } else if(mode==='over'){
+      ctx.fillStyle='rgba(7,7,10,'+Math.min(0.6,overT)+')';ctx.fillRect(0,0,W,H);
+      const humanKiller=h&&h.killer;
+      const won=(g.winners==='killer')===!!humanKiller;
+      const big=Math.min(46,W/13);
+      if(g.winners==='killer') text('THE BELL RINGS FOR NO ONE.',cx,H*0.38,Math.min(38,W/16),COL.red,600,2.5);
+      else text('THE KILLERS WERE FOUND.',cx,H*0.38,big,COL.fg,600,3);
+      text('THE KILLERS WERE '+NAMES[g.killers[0]]+' & '+NAMES[g.killers[1]]+'.',cx,H*0.38+big*0.9,15,'rgba(255,51,70,0.9)',600,2);
+      text(won?'YOU WON.':'YOU LOST.',cx,H*0.38+big*0.9+26,13,won?'rgba(255,176,46,0.9)':'rgba(242,243,245,0.6)',400,2);
+      if(overT>0.5){
+        const bl=0.55+0.4*Math.sin(performance.now()/380);
+        text('CLICK — ONE MORE ROUND',cx,H*0.68,15,'rgba(242,243,245,'+bl+')',600,2.5);
+      }
+    }
+  }
+})();
+</script>
+</body>
+</html>

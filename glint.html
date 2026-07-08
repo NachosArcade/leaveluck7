@@ -1,0 +1,889 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>GLINT</title>
+<style>
+  html,body{margin:0;padding:0;background:#07070a;height:100%;overflow:hidden;touch-action:none;user-select:none;-webkit-user-select:none}
+  canvas{display:block;cursor:crosshair}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+"use strict";
+/* =====================================================================
+   GLINT — after an old Sandbox custom.
+   One far eye. Seven runners. An open field.
+   The eye kills whoever it sees. Cross anyway.
+   ===================================================================== */
+
+/* ----------------------------- SIM ---------------------------------- */
+const CFG = {
+  fieldW: 460, fieldH: 880,
+  playerR: 9, runSpeed: 150,
+  aimV: 310, lockT: 0.22, glintT: 0.16, boltT: 1.7, rayW: 13,
+  towerX: 230, towerY: 30, winY: 80, winHalf: 60, climbT: 1.7,
+  tideStart: 30, tideV: 30,
+  timeCap: 200
+};
+
+function rngFactory(seed){ let s=(seed>>>0)||1; return function(){ s=(s*1664525+1013904223)>>>0; return s/4294967296; }; }
+
+function createGame(seed, humanIndex, humanRole){
+  const rand=rngFactory(seed);
+  const g={
+    rand:rand, time:0,
+    phase:'reveal', phaseT:2.6,
+    players:[], rocks:[], events:[],
+    aim:{x:CFG.towerX,y:CFG.fieldH*0.6,vx:0,vy:0},
+    target:-1, lock:0, glint:0, bolt:0, sinceShot:9,
+    tide:CFG.fieldH+40,
+    sniper:-1,
+    over:false, winners:'', humanIndex:humanIndex
+  };
+  // who is the eye?
+  if(humanIndex>=0&&humanRole==='sniper') g.sniper=humanIndex;
+  else if(humanRole==='lottery') g.sniper=(rand()*8)|0;
+  else {
+    g.sniper=(rand()*8)|0;
+    if(g.sniper===humanIndex) g.sniper=(g.sniper+1)%8; // runner unless chosen
+  }
+  const deck=['hopper','hopper','rabbit','baiter','follower','follower','turtle'];
+  for(let i=deck.length-1;i>0;i--){const j=(rand()*(i+1))|0;const t=deck[i];deck[i]=deck[j];deck[j]=t;}
+  let di=0;
+  for(let i=0;i<8;i++){
+    const isSniper=i===g.sniper;
+    const isBot=i!==humanIndex;
+    g.players.push({
+      id:i,
+      x:isSniper?CFG.towerX:40+((i>g.sniper?i-1:i)/6)*(CFG.fieldW-80),
+      y:isSniper?CFG.towerY:CFG.fieldH-30-rand()*20,
+      tx:0, ty:0, vx:0, vy:0,
+      alive:true, human:!isBot, sniper:isSniper,
+      expT:0, heat:0, climb:0, deathT:-1,
+      bot:isBot&&!isSniper?{per:deck[di++],think:rand()*0.4,dashT:0,peek:0,hideX:0,hideY:0,nerve:0,lastGo:0}:null
+    });
+    g.players[i].tx=g.players[i].x; g.players[i].ty=g.players[i].y;
+  }
+  // the field: cover thins as you climb
+  let y=CFG.fieldH-140;
+  while(y>430){
+    const density=(y/CFG.fieldH); // more rocks low, fewer high
+    const n=y>560?(2+(rand()*2|0)):(y>320?(1+(rand()*2|0)):(rand()<0.75?1:2));
+    const used=[];
+    for(let k=0;k<n;k++){
+      let x=40+rand()*(CFG.fieldW-80), tries=0;
+      while(tries<20&&used.some(u=>Math.abs(u-x)<90)){x=40+rand()*(CFG.fieldW-80);tries++;}
+      used.push(x);
+      g.rocks.push({x:x,y:y+ (rand()-0.5)*26, r:17+rand()*9});
+    }
+    y-=78+rand()*26;
+  }
+  return g;
+}
+
+function covered(g,p){
+  // is the segment eye->runner broken by a rock?
+  const sx=CFG.towerX, sy=CFG.towerY;
+  const dx=p.x-sx, dy=p.y-sy;
+  const L=Math.hypot(dx,dy)||1;
+  for(const r of g.rocks){
+    const t=((r.x-sx)*dx+(r.y-sy)*dy)/(L*L);
+    if(t<=0.02||t>=0.98) continue;
+    const cx=sx+dx*t, cy=sy+dy*t;
+    if(Math.hypot(r.x-cx,r.y-cy)<r.r+2) return true;
+  }
+  return false;
+}
+
+function fire(g){
+  const sx=CFG.towerX, sy=CFG.towerY;
+  let dx=g.aim.x-sx, dy=g.aim.y-sy;
+  const L=Math.hypot(dx,dy)||1;
+  dx/=L; dy/=L;
+  // the round flies until it hits rock or runner
+  let hitRock=1e9;
+  for(const r of g.rocks){
+    const t=(r.x-sx)*dx+(r.y-sy)*dy;
+    if(t<=0) continue;
+    const cx=sx+dx*t, cy=sy+dy*t;
+    if(Math.hypot(r.x-cx,r.y-cy)<r.r&&t<hitRock) hitRock=t;
+  }
+  let victim=null, vt=1e9;
+  for(const p of g.players){
+    if(!p.alive||p.sniper) continue;
+    const t=(p.x-sx)*dx+(p.y-sy)*dy;
+    if(t<=0||t>hitRock) continue;
+    const cx=sx+dx*t, cy=sy+dy*t;
+    if(Math.hypot(p.x-cx,p.y-cy)<CFG.rayW&&t<vt){vt=t;victim=p;}
+  }
+  const endT=victim?vt:Math.min(hitRock,1400);
+  g.events.push({t:'crack',x1:sx,y1:sy,x2:sx+dx*endT,y2:sy+dy*endT,hit:!!victim});
+  if(victim){
+    victim.alive=false; victim.deathT=g.time;
+    g.events.push({t:'kill',id:victim.id,x:victim.x,y:victim.y,human:victim.human});
+  }
+  g.bolt=CFG.boltT; g.sinceShot=0; g.lock=0; g.glint=0;
+  checkWin(g);
+}
+
+function sniperBot(g,dt){
+  // pick the most dangerous exposed runner
+  if(g.bolt>0) { g.bolt-=dt; }
+  let staged=0;
+  for(const p of g.players){
+    if(p.alive&&!p.sniper&&p.y<560) staged++;
+  }
+  let best=null,bs=-1;
+  for(const p of g.players){
+    if(!p.alive||p.sniper) continue;
+    if(staged>=2&&p.y>620) continue; // the back field no longer matters
+    if(covered(g,p)){ p.expT=Math.max(0,p.expT-dt*2); continue; }
+    p.expT+=dt;
+    // chase anything reachable: even a lost chase parks the aim on their next rock
+    const dAim=Math.hypot(p.x-g.aim.x,p.y-g.aim.y);
+    const rem=Math.hypot(p.tx-p.x,p.ty-p.y)/CFG.runSpeed;
+    const tau=Math.max(0,(dAim-30)/CFG.aimV);
+    if(tau>rem+0.5&&p.id!==g.target&&p.y>200) continue;
+    const moving=Math.hypot(p.vx,p.vy)>20?1:0;
+    let s=(CFG.fieldH-p.y)*1.4+p.expT*60+moving*40-dAim*0.5+p.heat*220;
+    if(p.climb>0) s+=1e5; // a hand on the ladder outranks everything
+    if(p.id===g.target) s*=1.45; // loyalty: the eye does not wander mid-lock
+    if(s>bs){bs=s;best=p;}
+  }
+  g.target=best?best.id:-1;
+  // traverse the aim
+  let dx2=0,dy2=0,spCap=CFG.aimV;
+  if(best){
+    // hitscan rifle: no lead — put the dot ON them
+    dx2=best.x-g.aim.x;
+    dy2=best.y-g.aim.y;
+  } else {
+    // nobody exposed: ambush the front of the PACK — company pulls the eye
+    let fr=null,frSc=1e9;
+    for(const p of g.players){
+      if(!p.alive||p.sniper) continue;
+      let near=0;
+      for(const q of g.players){
+        if(!q.alive||q.sniper||q.id===p.id) continue;
+        if(Math.abs(q.y-p.y)<230) near++;
+      }
+      const sc=p.y-near*55;
+      if(sc<frSc){frSc=sc;fr=p;}
+    }
+    if(fr){ dx2=fr.x-g.aim.x; dy2=fr.y-14-g.aim.y; spCap=CFG.aimV*0.75; }
+  }
+  const d=Math.hypot(dx2,dy2);
+  if(d>2){
+    const sp=Math.min(spCap,d*6);
+    g.aim.x+=dx2/d*sp*dt;
+    g.aim.y+=dy2/d*sp*dt;
+  }
+  // lock, glint, crack
+  // heat is remembered per runner: show yourself twice, die the second time
+  const on=best&&Math.hypot(best.x-g.aim.x,best.y-g.aim.y)<34&&g.bolt<=0;
+  if(on){
+    best.heat+=dt;
+    if(best.heat>=CFG.lockT){
+      g.glint+=dt;
+      if(g.glint===dt) g.events.push({t:'glint'});
+      if(g.glint>=CFG.glintT){
+        // fire discipline: with runners staged under the tower, the round is for the ladder
+        let close=0;
+        for(const q of g.players){
+          if(q.alive&&!q.sniper&&q.y<520&&q.id!==best.id) close++;
+        }
+        if(best.y>430&&best.climb<=0&&close>=1) g.glint=CFG.glintT; // hold
+        else fire(g);
+      }
+    }
+  } else g.glint=0;
+  for(const p of g.players){
+    if(!p.alive||p.sniper) continue;
+    if(!(on&&p===best)) p.heat=Math.max(0,p.heat-dt*0.15);
+  }
+  g.lock=best?Math.min(best.heat,CFG.lockT):0;
+}
+
+function sniperHuman(g,dt,input){
+  if(g.bolt>0) g.bolt-=dt;
+  if(input){
+    const dx2=input.ax-g.aim.x, dy2=input.ay-g.aim.y;
+    const d=Math.hypot(dx2,dy2);
+    if(d>2){
+      const sp=Math.min(CFG.aimV,d*6);
+      g.aim.x+=dx2/d*sp*dt;
+      g.aim.y+=dy2/d*sp*dt;
+    }
+    if(input.fire&&g.bolt<=0) fire(g);
+  }
+}
+
+function runnerBots(g,dt){
+  // the only safe truth: the bolt is cycling. everything else is nerve.
+  const windowOpen=g.bolt>0||g.sinceShot<CFG.boltT*0.62;
+  const NERVE={hopper:1.3,rabbit:0.5,baiter:2.2,follower:2.4,turtle:3.2};
+  for(const p of g.players){
+    if(!p.alive||p.sniper||!p.bot) continue;
+    const b=p.bot;
+    b.think-=dt;
+    const inCover=covered(g,p);
+    const tideNear=p.y>g.tide-110;
+    if(b.think>0) continue;
+    b.think=0.14+g.rand()*0.12;
+    // find the next shadow up-field
+    let next=null,nd=1e9;
+    for(const r of g.rocks){
+      if(r.y+r.r+12>p.y-40) continue; // the hide-spot itself must be real progress
+      const d=Math.hypot(r.x-p.x,r.y-p.y)+Math.abs(r.x-p.x)*0.6; // prefer up-field over sideways
+      if(d<nd){nd=d;next=r;}
+    }
+    let dashPoint;
+    if(next){
+      // hide on the true shadow axis: tower->rock, extended past the rock
+      const ax=next.x-CFG.towerX, ay=next.y-CFG.towerY, al=Math.hypot(ax,ay)||1;
+      dashPoint={x:next.x+ax/al*(next.r+13), y:next.y+ay/al*(next.r+13)};
+    } else dashPoint={x:CFG.towerX,y:CFG.towerY+40};
+    const targeted=g.target===p.id;
+    let go=false;
+    if(!next){
+      // the last line: everyone crouched at the final rocks. commit on a crack, together, or when the water says so
+      let naked=0;
+      for(const q of g.players){
+        if(!q.alive||q.sniper||q.id===p.id) continue;
+        if(q.y<470&&Math.hypot(q.vx,q.vy)>60) naked++;
+      }
+      // selfish mortals: join the rush only if the eye is visibly on someone else
+      const aimNearMe=Math.hypot(g.aim.x-p.x,g.aim.y-p.y)<170;
+      go=windowOpen||tideNear||(naked>=1&&!aimNearMe)||g.time-b.lastGo>3.5+b.nerve;
+    }
+    else if(tideNear) go=true;
+    else if(b.per==='rabbit') go=windowOpen; // fastest nerve below — sets the tempo, pays for it
+    else if(b.per==='hopper') go=windowOpen||!targeted&&g.bolt>CFG.boltT*0.4;
+    else if(b.per==='baiter'){
+      if(inCover&&!windowOpen){
+        // step out, invite the shot, step back
+        b.peek-=dt;
+        if(b.peek<=0){ b.peek=1.6+g.rand(); }
+        if(b.peek<0.55){
+          // step clear of the shadow, sideways to the sightline — a real invitation
+          const ldx=p.x-CFG.towerX, ldy=p.y-CFG.towerY, ll=Math.hypot(ldx,ldy)||1;
+          p.tx=p.x+(-ldy/ll)*36; p.ty=p.y+(ldx/ll)*36;
+          continue;
+        }
+        p.tx=b.hideX||p.x; p.ty=b.hideY||p.y;
+        continue;
+      }
+      go=windowOpen;
+    }
+    else if(b.per==='follower'){
+      let movers=0;
+      for(const q of g.players){
+        if(!q.alive||q.sniper||q.id===p.id) continue;
+        if(Math.hypot(q.vx,q.vy)>60) movers++;
+      }
+      go=windowOpen&&movers>=1; // the window must be real, not just the herd
+    }
+    else if(b.per==='turtle') go=windowOpen&&nd<170;
+    // nerve: nobody waits forever on a silent field
+    if(!go&&g.time-b.lastGo>(NERVE[b.per]||2)+b.nerve) go=true;
+    if(targeted&&inCover) go=false; // never step out while the eye holds you
+    // catch your breath: one rock per window, not a relay sprint
+    if(inCover&&!b.wasCov) b.arrive=g.time;
+    b.wasCov=inCover;
+    if(go&&inCover&&g.time-(b.arrive||0)<0.5&&!tideNear&&p.y>=170) go=false;
+    if(go){
+      b.lastGo=g.time; b.nerve=g.rand()*1.6;
+      p.tx=dashPoint.x+(g.rand()-0.5)*14;
+      p.ty=dashPoint.y;
+      b.hideX=dashPoint.x; b.hideY=dashPoint.y;
+    } else if(inCover){
+      p.tx=p.x; p.ty=p.y;
+    } else {
+      // exposed and it is not the moment: dive for the nearest shadow, even backward
+      let dive=null,dd=1e9;
+      for(const r of g.rocks){
+        const d=Math.hypot(r.x-p.x,r.y-p.y);
+        if(d<dd){dd=d;dive=r;}
+      }
+      if(dive){
+        const ax=dive.x-CFG.towerX, ay=dive.y-CFG.towerY, al=Math.hypot(ax,ay)||1;
+        p.tx=dive.x+ax/al*(dive.r+13); p.ty=dive.y+ay/al*(dive.r+13);
+      }
+    }
+  }
+}
+
+function checkWin(g){
+  if(g.over) return;
+  const alive=g.players.filter(p=>p.alive&&!p.sniper);
+  if(alive.length===0){
+    g.over=true; g.winners='sniper';
+    g.events.push({t:'end',winners:'sniper'});
+    return;
+  }
+  for(const p of alive){
+    if(p.climb>=CFG.climbT){
+      g.over=true; g.winners='runners'; g.hero=p.id;
+      const s=g.players[g.sniper];
+      s.alive=false;
+      g.events.push({t:'towerfall',id:p.id});
+      g.events.push({t:'end',winners:'runners'});
+      return;
+    }
+  }
+  if(g.time>CFG.timeCap){
+    g.over=true; g.winners='sniper';
+    g.events.push({t:'end',winners:'sniper'});
+  }
+}
+
+function step(g,dt,input){
+  if(g.over) return;
+  g.time+=dt;
+  if(g.phase==='reveal'){
+    g.phaseT-=dt;
+    if(g.phaseT<=0) g.phase='live';
+    return;
+  }
+  g.sinceShot+=dt;
+  // the eye
+  if(g.humanIndex>=0&&g.players[g.sniper].human) sniperHuman(g,dt,input&&input.sniper?input:null);
+  else sniperBot(g,dt);
+  // the runners
+  runnerBots(g,dt);
+  if(input&&!input.sniper&&g.humanIndex>=0){
+    const h=g.players[g.humanIndex];
+    if(h.alive&&!h.sniper){ h.tx=input.x; h.ty=input.y; }
+  }
+  for(const p of g.players){
+    if(!p.alive||p.sniper) continue;
+    const dx=p.tx-p.x, dy=p.ty-p.y, d=Math.hypot(dx,dy);
+    let dvx=0,dvy=0;
+    if(d>2){const sp=Math.min(CFG.runSpeed,d*8);dvx=dx/d*sp;dvy=dy/d*sp;}
+    const k=Math.min(1,9*dt);
+    p.vx+=(dvx-p.vx)*k; p.vy+=(dvy-p.vy)*k;
+    p.x+=p.vx*dt; p.y+=p.vy*dt;
+    p.x=Math.max(14,Math.min(CFG.fieldW-14,p.x));
+    p.y=Math.max(40,Math.min(CFG.fieldH-14,p.y));
+    // the climb: at the tower base, in full view, hand over hand toward the eye
+    if(p.y<CFG.winY&&Math.abs(p.x-CFG.towerX)<CFG.winHalf){
+      if(p.climb===0) g.events.push({t:'climb',id:p.id});
+      p.climb+=dt;
+    } else p.climb=Math.max(0,p.climb-dt*2.5);
+  }
+  // gentle separation
+  for(let i=0;i<g.players.length;i++){
+    const a=g.players[i]; if(!a.alive||a.sniper) continue;
+    for(let j=i+1;j<g.players.length;j++){
+      const b=g.players[j]; if(!b.alive||b.sniper) continue;
+      let dx=b.x-a.x, dy=b.y-a.y, d=Math.hypot(dx,dy);
+      const min=CFG.playerR*2;
+      if(d<min&&d>0.01){
+        const push=(min-d)/2; dx/=d; dy/=d;
+        a.x-=dx*push;a.y-=dy*push;b.x+=dx*push;b.y+=dy*push;
+      }
+    }
+  }
+  // the tide: the world closes the door behind you
+  if(g.time>CFG.tideStart){
+    g.tide-=CFG.tideV*dt;
+    for(const p of g.players){
+      if(!p.alive||p.sniper) continue;
+      if(p.y>g.tide){
+        p.alive=false; p.deathT=g.time;
+        g.events.push({t:'tide',id:p.id,x:p.x,y:p.y,human:p.human});
+      }
+    }
+  }
+  checkWin(g);
+  if(g.events.length>500) g.events.splice(0,400);
+}
+
+globalThis.__SIM__={CFG:CFG,createGame:createGame,step:step,covered:covered};
+
+/* ------------------------- BROWSER SHELL ----------------------------- */
+if (typeof window!=='undefined') (function(){
+  const cv=document.getElementById('c'), ctx=cv.getContext('2d');
+  const COL={bg:'#07070a',fg:'#f2f3f5',red:'#ff3346',amber:'#ffb02e'};
+  const PCOLS=['#f2f3f5','#4fd1ff','#3dffc0','#8aff5a','#ffd24f','#ff9e4a','#ff7ad9','#b48bff'];
+  function withA(hex,a){
+    const r=parseInt(hex.slice(1,3),16),g2=parseInt(hex.slice(3,5),16),b=parseInt(hex.slice(5,7),16);
+    return 'rgba('+r+','+g2+','+b+','+a+')';
+  }
+  const NAMES=['WHITE','SKY','TEAL','GREEN','GOLD','ORANGE','PINK','VIOLET'];
+
+  let W=0,H=0,DPR=1,SC=1,OX=0,OY=0;
+  function resize(){
+    DPR=Math.min(2,window.devicePixelRatio||1);
+    W=window.innerWidth;H=window.innerHeight;
+    cv.width=W*DPR;cv.height=H*DPR;
+    cv.style.width=W+'px';cv.style.height=H+'px';
+    SC=Math.min(W/(CFG.fieldW+60),H/(CFG.fieldH+40));
+    OX=(W-CFG.fieldW*SC)/2; OY=(H-CFG.fieldH*SC)/2;
+  }
+  window.addEventListener('resize',resize);resize();
+  function toField(cx,cy){ return {x:(cx-OX)/SC, y:(cy-OY)/SC}; }
+
+  let mode='title', g=createGame((Math.random()*1e9)|0,-1), overT=0, attractWait=0;
+
+  /* ================== LEAVELUCK PARTY HOOK ================== */
+  const PARTY=(function(){try{const q=new URLSearchParams(location.search);if(q.get('party')!=='1')return null;return{seed:(parseInt(q.get('seed'),10)||1)>>>0,human:q.has('human')?parseInt(q.get('human'),10):0,demo:q.get('demo')==='1',names:q.get('names')?q.get('names').split(',').map(decodeURIComponent):null,sent:false,rt:null};}catch(e){return null;}})();
+  if(PARTY&&PARTY.names&&typeof NAMES!=='undefined'){for(let i=0;i<8&&i<PARTY.names.length;i++){const nn=(PARTY.names[i]||'').slice(0,10).toUpperCase();if(nn)NAMES[i]=nn;}}
+  function partyRank(){
+    const sn=g.sniper;
+    const runners=g.players.filter(p=>!p.sniper).map(p=>p.id).sort(function(a,b){
+      const A=g.players[a],B=g.players[b];
+      if((g.hero===a)!==(g.hero===b)) return g.hero===a?-1:1;
+      if(A.alive!==B.alive) return A.alive?-1:1;
+      return (B.deathT||0)-(A.deathT||0);
+    });
+    if(g.winners==='sniper') return [sn].concat(runners);
+    return runners.concat([sn]);
+  }
+  if(PARTY){
+    /* the conductor: the level starts ON the downbeat of its own song */
+    PARTY.trk=null; PARTY.began=false;
+    function partyBegin(){
+      if(PARTY.began) return; PARTY.began=true;
+      const tr=PARTY.trk;
+      if(!tr||!tr.bpm||PARTY.demo){ newGame(); return; }
+      const beat=60/tr.bpm, bar=beat*4;
+      const grid=tr.epoch+tr.offset;
+      let wait=(bar-(((Date.now()/1000)-grid)%bar))%bar;
+      if(wait<0.15) wait+=bar;
+      setTimeout(function(){
+        newGame();
+        if(g&&typeof g.phaseT==='number'&&g.phaseT>0) g.phaseT=Math.max(g.phaseT,beat*4); // the reveal breathes one bar
+        const until=Date.now()/1000+beat*8;
+        (function pulse(){
+          if(Date.now()/1000>until||mode==='title') return;
+          try{
+            const cv=document.getElementById('c'), c2=cv.getContext('2d');
+            const ph=(((Date.now()/1000)-grid)%beat)/beat;
+            const a=Math.max(0,0.30*(1-ph));
+            c2.save();
+            c2.strokeStyle='rgba(255,51,70,'+a.toFixed(3)+')';
+            c2.lineWidth=10*(1-ph)+2;
+            c2.strokeRect(6,6,cv.width-12,cv.height-12);
+            c2.restore();
+          }catch(e){}
+          requestAnimationFrame(pulse);
+        })();
+      },wait*1000);
+    }
+    window.addEventListener('message',function(e){
+      const d=e.data||{};
+      if(d.ll==='track'&&!PARTY.demo&&d.bpm>0){
+        PARTY.trk={bpm:d.bpm,offset:d.offset||0,epoch:d.epoch||Date.now()/1000};
+        if(!PARTY.began) partyBegin();
+      }
+    });
+    setTimeout(partyBegin,1200); // if the conductor is silent, play anyway
+    setInterval(function(){
+      if(!PARTY.demo&&!PARTY.deadSent&&mode!=='title'&&g&&!g.over){
+        const hp=g.players&&g.players[PARTY.human];
+        if(hp&&hp.alive===false){
+          PARTY.deadSent=true;
+          try{parent.postMessage({ll:'dead',game:'glint'},'*');}catch(e){}
+        }
+      }
+      if(mode!=='title'&&g&&g.over){
+        if(PARTY.demo){
+          if(!PARTY.rt) PARTY.rt=setTimeout(function(){PARTY.rt=null;newGame();},1500);
+          return;
+        }
+        if(!PARTY.sent){
+          PARTY.sent=true;
+          setTimeout(function(){try{parent.postMessage({ll:'result',game:'glint',rank:partyRank()},'*');}catch(e){}},1700);
+        }
+      }
+    },160);
+  }
+  /* =========================================================== */
+  const fx={tracers:[],parts:[],flash:0,shake:0,glintFx:0};
+  let fireQueued=false, heartT=0;
+
+  const ptr={x:CFG.towerX,y:CFG.fieldH-40,has:false}; const keys={};
+  window.addEventListener('pointermove',e=>{const p=toField(e.clientX,e.clientY);ptr.x=p.x;ptr.y=p.y;ptr.has=true;});
+  window.addEventListener('pointerdown',e=>{
+    ensureAudio();
+    const p=toField(e.clientX,e.clientY);ptr.x=p.x;ptr.y=p.y;ptr.has=true;
+    if(mode==='title'){ if(!PARTY) newGame(); return; }
+    if(mode==='over'&&overT>0.5){ if(!PARTY) newGame(); return; }
+    fireQueued=true;
+  });
+  window.addEventListener('contextmenu',e=>e.preventDefault());
+  const KEYMAP={ArrowUp:'up',KeyW:'up',ArrowDown:'down',KeyS:'down',ArrowLeft:'left',KeyA:'left',ArrowRight:'right',KeyD:'right'};
+  window.addEventListener('keydown',e=>{
+    ensureAudio();
+    if(KEYMAP[e.code]){keys[KEYMAP[e.code]]=true;e.preventDefault();}
+    if(e.code==='KeyM'){muted=!muted;}
+    if(e.code==='Space'||e.code==='Enter'){
+      e.preventDefault();
+      if(mode==='title'){ if(!PARTY) newGame(); }
+      else if(mode==='over'&&overT>0.5){ if(!PARTY) newGame(); }
+      else fireQueued=true;
+    }
+  });
+  window.addEventListener('keyup',e=>{if(KEYMAP[e.code])keys[KEYMAP[e.code]]=false;});
+
+  function newGame(){
+    const role=Math.random()<0.25?'sniper':'runner';
+    g=createGame(PARTY&&!PARTY.demo?PARTY.seed:(Math.random()*1e9)|0,PARTY?(PARTY.demo?-1:PARTY.human):0,PARTY?'lottery':role);
+    mode='play';overT=0;
+    fx.tracers.length=0;fx.parts.length=0;fx.flash=0;fx.shake=0;
+    ptr.has=false;fireQueued=false;
+  }
+
+  let AC=null,master=null,muted=false;
+  function ensureAudio(){
+    if(AC) return;
+    try{AC=new (window.AudioContext||window.webkitAudioContext)();
+      master=AC.createGain();master.gain.value=0.5;master.connect(AC.destination);
+    }catch(e){}
+  }
+  function tone(f,dur,type,vol,slide,when){
+    if(!AC||muted) return;
+    try{
+      const t0=AC.currentTime+(when||0);
+      const o=AC.createOscillator(),gn=AC.createGain();
+      o.type=type||'sine';o.frequency.setValueAtTime(f,t0);
+      if(slide)o.frequency.exponentialRampToValueAtTime(Math.max(1,slide),t0+dur);
+      gn.gain.setValueAtTime(vol,t0);
+      gn.gain.exponentialRampToValueAtTime(0.0001,t0+dur);
+      o.connect(gn);gn.connect(master);
+      o.start(t0);o.stop(t0+dur+0.02);
+    }catch(e){}
+  }
+  function crackSound(){
+    tone(1900,0.03,'square',0.14);
+    tone(120,0.28,'sawtooth',0.2,35);
+    tone(600,0.16,'triangle',0.07,90,0.05); // the echo off the field
+    tone(300,0.22,'triangle',0.05,60,0.14);
+  }
+
+  function drainEvents(silent){
+    for(const ev of g.events){
+      if(ev.t==='crack'){
+        fx.tracers.push({x1:ev.x1,y1:ev.y1,x2:ev.x2,y2:ev.y2,t:0});
+        fx.shake=Math.max(fx.shake,ev.hit?0.5:0.25);
+        if(!silent) crackSound();
+      }
+      else if(ev.t==='glint'){
+        fx.glintFx=0.32;
+        if(!silent) tone(2200,0.08,'sine',0.09,3100);
+      }
+      else if(ev.t==='kill'){
+        for(let i=0;i<9;i++){
+          const a=Math.random()*Math.PI*2,sp=50+Math.random()*120;
+          fx.parts.push({x:ev.x,y:ev.y,vx:Math.cos(a)*sp,vy:Math.sin(a)*sp,t:0,life:0.5,col:PCOLS[ev.id]});
+        }
+        if(ev.human){ fx.flash=0.7; fx.shake=1; if(!silent) tone(65,0.5,'sine',0.3,30); }
+      }
+      else if(ev.t==='tide'){
+        for(let i=0;i<7;i++){
+          const a=Math.random()*Math.PI*2,sp=40+Math.random()*90;
+          fx.parts.push({x:ev.x,y:ev.y,vx:Math.cos(a)*sp,vy:Math.sin(a)*sp,t:0,life:0.5,col:'#ff3346'});
+        }
+        if(ev.human){ fx.flash=0.7; fx.shake=1; }
+        if(!silent) tone(180,0.3,'sawtooth',0.1,40);
+      }
+      else if(ev.t==='climb'){
+        if(!silent) tone(520,0.12,'square',0.07,780);
+      }
+      else if(ev.t==='towerfall'){
+        fx.shake=1;
+        for(let i=0;i<14;i++){
+          const a=Math.random()*Math.PI*2,sp=60+Math.random()*140;
+          fx.parts.push({x:CFG.towerX,y:CFG.towerY,vx:Math.cos(a)*sp,vy:Math.sin(a)*sp,t:0,life:0.6,col:PCOLS[g.sniper]});
+        }
+        if(!silent) tone(200,0.6,'sawtooth',0.16,40);
+      }
+      else if(ev.t==='end'){
+        if(!silent){
+          const humanSniper=g.humanIndex>=0&&g.players[g.humanIndex].sniper;
+          const won=(ev.winners==='sniper')===humanSniper;
+          if(won)[440,554,659,880].forEach((f,i)=>tone(f,0.18,'sine',0.13,0,i*0.09));
+          else tone(98,0.6,'sine',0.15,55);
+        }
+      }
+    }
+    g.events.length=0;
+  }
+
+  let last=performance.now();
+  function frame(now){
+    const dt=Math.min(0.05,(now-last)/1000);last=now;
+    update(dt);draw();
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+
+  function update(dt){
+    fx.flash=Math.max(0,fx.flash-dt*2.2);
+    fx.shake=Math.max(0,fx.shake-dt*4);
+    fx.glintFx=Math.max(0,fx.glintFx-dt);
+    for(const t of fx.tracers)t.t+=dt;
+    fx.tracers=fx.tracers.filter(t=>t.t<0.22);
+    for(const p of fx.parts){p.t+=dt;p.x+=p.vx*dt;p.y+=p.vy*dt;p.vx*=Math.pow(0.05,dt);p.vy*=Math.pow(0.05,dt);}
+    fx.parts=fx.parts.filter(p=>p.t<p.life);
+
+    if(mode==='title'){
+      step(g,dt,null);
+      if(g.over){attractWait+=dt;if(attractWait>1.8){g=createGame((Math.random()*1e9)|0,-1);attractWait=0;}}
+      drainEvents(true);
+      return;
+    }
+    let input=null;
+    const h=g.humanIndex>=0?g.players[g.humanIndex]:null;
+    if(mode==='play'&&h&&h.alive){
+      if(h.sniper){
+        input={sniper:true, ax:ptr.x, ay:ptr.y, fire:fireQueued};
+      } else {
+        let x=h.x,y=h.y;
+        if(keys.up||keys.down||keys.left||keys.right){
+          const vx=(keys.right?1:0)-(keys.left?1:0),vy=(keys.down?1:0)-(keys.up?1:0);
+          x=h.x+vx*400;y=h.y+vy*400;
+        } else if(ptr.has){x=ptr.x;y=ptr.y;}
+        input={x:x,y:y};
+      }
+    }
+    fireQueued=false;
+    step(g,dt,input);
+    // your heart, when the eye is close
+    if(h&&h.alive&&!h.sniper&&!g.over){
+      const d=Math.hypot(g.aim.x-h.x,g.aim.y-h.y);
+      heartT-=dt;
+      if(d<70&&heartT<=0){ heartT=Math.max(0.18,d/70*0.5); tone(56,0.08,'sine',0.15,42); }
+    }
+    drainEvents(false);
+    if(g.over&&mode==='play'){ mode='over'; overT=0; }
+    if(mode==='over') overT+=dt;
+  }
+
+  function text(str,x,y,size,color,weight,spacing){
+    ctx.fillStyle=color;
+    ctx.font=(weight||400)+' '+size+'px ui-monospace, Menlo, Consolas, monospace';
+    ctx.textAlign='center';ctx.textBaseline='middle';
+    try{ctx.letterSpacing=(spacing||0)+'px';}catch(e){}
+    ctx.fillText(str,x,y);
+    try{ctx.letterSpacing='0px';}catch(e){}
+  }
+  function ord(n){const s=['th','st','nd','rd'],v=n%100;return n+(s[(v-20)%10]||s[v]||s[0]);}
+
+  function drawScene(){
+    ctx.save();
+    const shx=(Math.random()-0.5)*fx.shake*7,shy=(Math.random()-0.5)*fx.shake*7;
+    ctx.translate(OX+shx,OY+shy);
+    ctx.scale(SC,SC);
+
+    // the field
+    ctx.fillStyle='rgba(242,243,245,0.02)';
+    ctx.fillRect(0,0,CFG.fieldW,CFG.fieldH);
+    ctx.strokeStyle='rgba(242,243,245,0.25)';ctx.lineWidth=1.5;
+    ctx.strokeRect(0,0,CFG.fieldW,CFG.fieldH);
+    // distance ticks
+    ctx.strokeStyle='rgba(242,243,245,0.05)';
+    for(let y=160;y<CFG.fieldH;y+=160){
+      ctx.beginPath();ctx.moveTo(0,y);ctx.lineTo(CFG.fieldW,y);ctx.stroke();
+    }
+
+    // shadows: the only mercy on the field
+    for(const r of g.rocks){
+      const dx=r.x-CFG.towerX, dy=r.y-CFG.towerY;
+      const L=Math.hypot(dx,dy)||1;
+      const ux=dx/L, uy=dy/L;
+      const px=-uy, py=ux;
+      const len=150;
+      ctx.fillStyle='rgba(0,0,0,0.30)';
+      ctx.beginPath();
+      ctx.moveTo(r.x+px*r.r,r.y+py*r.r);
+      ctx.lineTo(r.x-px*r.r,r.y-py*r.r);
+      ctx.lineTo(r.x-px*(r.r+8)+ux*len,r.y-py*(r.r+8)+uy*len);
+      ctx.lineTo(r.x+px*(r.r+8)+ux*len,r.y+py*(r.r+8)+uy*len);
+      ctx.closePath();ctx.fill();
+    }
+    // rocks
+    for(const r of g.rocks){
+      ctx.fillStyle='#20222c';
+      ctx.beginPath();ctx.arc(r.x,r.y,r.r,0,7);ctx.fill();
+      ctx.strokeStyle='rgba(242,243,245,0.35)';ctx.lineWidth=1.4;
+      ctx.stroke();
+    }
+
+    // the tower and the eye
+    ctx.strokeStyle='rgba(242,243,245,0.5)';ctx.lineWidth=2;
+    ctx.strokeRect(CFG.towerX-34,CFG.towerY-14,68,34);
+    ctx.beginPath();ctx.moveTo(CFG.towerX-46,CFG.towerY+20);ctx.lineTo(CFG.towerX+46,CFG.towerY+20);ctx.stroke();
+    const sn=g.players[g.sniper];
+    if(sn.alive){
+      ctx.fillStyle=PCOLS[g.sniper];
+      ctx.beginPath();ctx.arc(CFG.towerX,CFG.towerY,8,0,7);ctx.fill();
+    }
+    // the win zone
+    ctx.strokeStyle='rgba(255,176,46,0.35)';ctx.lineWidth=1;
+    ctx.setLineDash([5,7]);
+    ctx.strokeRect(CFG.towerX-CFG.winHalf,40,CFG.winHalf*2,CFG.winY-40);
+    ctx.setLineDash([]);
+
+    // the aim: a thin truth
+    if(!g.over&&sn.alive&&g.phase==='live'){
+      const dx=g.aim.x-CFG.towerX, dy=g.aim.y-CFG.towerY;
+      const L=Math.hypot(dx,dy)||1;
+      const ex=CFG.towerX+dx/L*1400, ey=CFG.towerY+dy/L*1400;
+      const hot=g.glint>0||fx.glintFx>0;
+      ctx.strokeStyle=hot?'rgba(255,51,70,0.85)':'rgba(255,51,70,'+(0.16+0.10*Math.sin(g.time*3))+')';
+      ctx.lineWidth=hot?1.8:1;
+      ctx.beginPath();ctx.moveTo(CFG.towerX,CFG.towerY);ctx.lineTo(ex,ey);ctx.stroke();
+      // the aim point
+      ctx.strokeStyle=hot?'rgba(255,51,70,0.95)':'rgba(255,51,70,0.45)';
+      ctx.lineWidth=1.4;
+      ctx.beginPath();ctx.arc(g.aim.x,g.aim.y,hot?10:7,0,7);ctx.stroke();
+      if(hot){
+        // the glint itself
+        ctx.fillStyle='rgba(255,255,255,0.9)';
+        ctx.beginPath();ctx.arc(CFG.towerX,CFG.towerY,4+3*Math.sin(g.time*40),0,7);ctx.fill();
+      }
+    }
+
+    // tracers
+    for(const t of fx.tracers){
+      const q=t.t/0.22;
+      ctx.strokeStyle='rgba(255,235,200,'+(0.9*(1-q))+')';
+      ctx.lineWidth=2.2*(1-q)+0.4;
+      ctx.beginPath();ctx.moveTo(t.x1,t.y1);ctx.lineTo(t.x2,t.y2);ctx.stroke();
+    }
+
+    // the tide
+    if(g.tide<CFG.fieldH+30){
+      ctx.fillStyle='rgba(255,51,70,0.13)';
+      ctx.fillRect(0,g.tide,CFG.fieldW,CFG.fieldH-g.tide+4);
+      ctx.strokeStyle='rgba(255,51,70,'+(0.5+0.3*Math.sin(g.time*6))+')';
+      ctx.lineWidth=2;
+      ctx.beginPath();ctx.moveTo(0,g.tide);ctx.lineTo(CFG.fieldW,g.tide);ctx.stroke();
+    }
+
+    // runners
+    for(const p of g.players){
+      if(!p.alive||p.sniper) continue;
+      const inCov=covered(g,p);
+      ctx.fillStyle='rgba(0,0,0,0.4)';
+      ctx.beginPath();ctx.arc(p.x+2.5,p.y+2.5,CFG.playerR*0.9,0,7);ctx.fill();
+      if(p.human){
+        ctx.fillStyle='rgba(242,243,245,0.13)';
+        ctx.beginPath();ctx.arc(p.x,p.y,CFG.playerR+7,0,7);ctx.fill();
+      }
+      ctx.fillStyle=withA(PCOLS[p.id],inCov?0.55:1);
+      ctx.beginPath();ctx.arc(p.x,p.y,CFG.playerR,0,7);ctx.fill();
+      // the climb: a ring closing hand over hand toward the eye
+      if(p.climb>0){
+        ctx.strokeStyle=withA(PCOLS[p.id],0.9);
+        ctx.lineWidth=2.6;
+        ctx.beginPath();
+        ctx.arc(p.x,p.y,CFG.playerR+8,-Math.PI/2,-Math.PI/2+Math.PI*2*(p.climb/CFG.climbT));
+        ctx.stroke();
+      }
+      // the eye holds you
+      if(g.target===p.id&&!g.over){
+        const fl=0.5+0.5*Math.sin(g.time*16);
+        ctx.strokeStyle='rgba(255,51,70,'+(0.5*fl)+')';
+        ctx.lineWidth=1.4;
+        ctx.beginPath();ctx.arc(p.x,p.y,CFG.playerR+6,0,7);ctx.stroke();
+      }
+    }
+    // the dead leave marks
+    for(const p of g.players){
+      if(p.alive||p.sniper) continue;
+      ctx.strokeStyle=withA(PCOLS[p.id],0.35);
+      ctx.lineWidth=1.6;
+      ctx.beginPath();
+      ctx.moveTo(p.x-5,p.y-5);ctx.lineTo(p.x+5,p.y+5);
+      ctx.moveTo(p.x+5,p.y-5);ctx.lineTo(p.x-5,p.y+5);
+      ctx.stroke();
+    }
+
+    for(const p of fx.parts){
+      const q=p.t/p.life;
+      ctx.fillStyle=withA(p.col,(1-q)*0.9);
+      ctx.fillRect(p.x-1.5,p.y-1.5,3,3);
+    }
+    ctx.restore();
+  }
+
+  function draw(){
+    ctx.setTransform(DPR,0,0,DPR,0,0);
+    ctx.fillStyle=COL.bg;ctx.fillRect(0,0,W,H);
+    drawScene();
+    if(fx.flash>0){ctx.fillStyle='rgba(255,255,255,'+(fx.flash*0.3)+')';ctx.fillRect(0,0,W,H);}
+    const cx=W/2;
+    const h=g.humanIndex>=0?g.players[g.humanIndex]:null;
+
+    if(mode==='title'){
+      ctx.fillStyle='rgba(7,7,10,0.78)';ctx.fillRect(0,0,W,H);
+      const ts=Math.min(80,W/8);
+      text('GLINT',cx,H*0.30,ts,COL.fg,600,ts*0.3);
+      ctx.fillStyle=COL.red;
+      ctx.fillRect(cx-ts*1.6,H*0.30+ts*0.72,ts*3.2,2);
+      text('ONE FAR EYE. SEVEN RUNNERS. AN OPEN FIELD.',cx,H*0.30+ts*1.1,Math.min(15,W/36),'rgba(242,243,245,0.85)',400,1.5);
+      text('THE EYE KILLS WHOEVER IT SEES. CROSS ANYWAY.',cx,H*0.30+ts*1.1+24,Math.min(15,W/36),'rgba(255,51,70,0.95)',400,1);
+      text('SHADOWS ARE SAFE. MOVE WHEN THE BOLT CYCLES. THE LAST STRETCH IS NAKED.',cx,H*0.30+ts*1.1+48,Math.min(13,W/42),'rgba(242,243,245,0.55)',400,1);
+      text('CLIMB THE TOWER AND THE EYE FALLS. THE CLIMB TAKES ONE FULL BOLT. SOMETIMES, THE EYE IS YOU.',cx,H*0.30+ts*1.1+70,Math.min(13,W/42),'rgba(255,176,46,0.7)',400,1);
+      const bl=0.55+0.4*Math.sin(performance.now()/380);
+      text('CLICK TO ENTER',cx,H*0.70,17,'rgba(242,243,245,'+bl+')',600,3);
+      text('RUNNER: MOUSE / WASD      EYE: MOUSE — AIM · CLICK — FIRE      M — SOUND',cx,H*0.70+34,11,'rgba(242,243,245,0.4)',400,1);
+      text('AFTER AN OLD SANDBOX CUSTOM',cx,H*0.70+56,10,'rgba(242,243,245,0.3)',400,2);
+      return;
+    }
+
+    if(mode==='play'&&g.phase==='reveal'&&h){
+      ctx.fillStyle='rgba(7,7,10,0.82)';ctx.fillRect(0,0,W,H);
+      if(h.sniper){
+        text('YOU ARE THE EYE',cx,H*0.42,Math.min(40,W/14),COL.red,600,4);
+        text('THEY ARE COMING FOR YOU. THE AIM TRAVERSES SLOWLY — LEAD YOUR SHOTS.',cx,H*0.42+40,13,'rgba(242,243,245,0.7)',400,1);
+        text('ONE ROUND, THEN THE BOLT. MAKE EACH ONE COUNT.',cx,H*0.42+64,13,'rgba(242,243,245,0.7)',400,1);
+      } else {
+        text('YOU ARE A RUNNER',cx,H*0.42,Math.min(40,W/14),COL.fg,600,4);
+        text('WATCH THE RAY. MOVE ON THE CRACK. SOMEONE MUST BE THE BAIT —',cx,H*0.42+40,13,'rgba(242,243,245,0.7)',400,1);
+        text('MOVE WHEN THE CRACK RINGS. CLIMB THE TOWER AND THE EYE FALLS.',cx,H*0.42+64,13,'rgba(242,243,245,0.7)',400,1);
+      }
+      return;
+    }
+
+    if(!g.over){
+      const alive=g.players.filter(p=>p.alive&&!p.sniper).length;
+      text(alive+' RUNNERS   ·   '+(g.bolt>0?'BOLT CYCLING':'ROUND CHAMBERED'),cx,26,12,g.bolt>0?'rgba(242,243,245,0.5)':'rgba(255,51,70,0.7)',400,1.5);
+      if(h&&h.alive&&h.sniper){
+        const r=1-Math.max(0,g.bolt)/CFG.boltT;
+        ctx.fillStyle='rgba(242,243,245,0.12)';
+        ctx.fillRect(cx-60,H-34,120,6);
+        ctx.fillStyle=r>=1?'rgba(255,51,70,0.9)':'rgba(242,243,245,0.5)';
+        ctx.fillRect(cx-60,H-34,120*Math.min(1,r),6);
+      } else if(h&&!h.alive){
+        text('DOWN · THE OTHERS RUN ON',cx,H-24,12,'rgba(255,51,70,0.8)',400,1.5);
+      } else if(h&&h.alive){
+        const d=Math.max(0,Math.round((h.y-CFG.winY)/8));
+        text(d+' TO THE TOWER',cx,H-24,11,'rgba(242,243,245,0.45)',400,1.5);
+      }
+    } else if(mode==='over'){
+      ctx.fillStyle='rgba(7,7,10,'+Math.min(0.6,overT)+')';ctx.fillRect(0,0,W,H);
+      const humanSniper=h&&h.sniper;
+      const won=(g.winners==='sniper')===!!humanSniper;
+      const big=Math.min(46,W/13);
+      if(g.winners==='sniper') text('THE FIELD IS QUIET.',cx,H*0.38,big,COL.red,600,3);
+      else text('THE EYE HAS FALLEN.',cx,H*0.38,big,COL.fg,600,3);
+      if(g.winners==='runners'&&g.hero!==undefined) text(NAMES[g.hero]+' MADE THE CLIMB.',cx,H*0.38+big*0.9,15,withA(PCOLS[g.hero],0.95),600,2);
+      else text('NO ONE MADE THE CLIMB.',cx,H*0.38+big*0.9,14,'rgba(242,243,245,0.7)',400,2);
+      text(won?'YOU WON.':'YOU LOST.',cx,H*0.38+big*0.9+26,13,won?'rgba(255,176,46,0.9)':'rgba(242,243,245,0.6)',400,2);
+      if(overT>0.5){
+        const bl=0.55+0.4*Math.sin(performance.now()/380);
+        text('CLICK — ONE MORE CROSSING',cx,H*0.68,15,'rgba(242,243,245,'+bl+')',600,2.5);
+      }
+    }
+  }
+})();
+</script>
+</body>
+</html>
